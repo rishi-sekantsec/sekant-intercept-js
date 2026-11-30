@@ -1,4 +1,4 @@
-export { InterceptScanner, YaraScanner } from './interceptScanner.mjs';
+export { InterceptScanner, YaraScanner, ScanInProgressError } from './interceptScanner.mjs';
 
 export { parsePEYara, createPEModule } from "./peModule.mjs";
 export { parseELFYaraFull, createELFModule } from "./elfModule.mjs";

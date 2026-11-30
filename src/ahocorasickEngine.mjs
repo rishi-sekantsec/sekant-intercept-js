@@ -124,7 +124,6 @@ export class AhoCorasick {
   constructor(rules) {
     this.root = new Node();
     this.groupCount = 0;
-    this.lastOffsets = new Float64Array(0);
     this.addRules(rules);
   }
 
@@ -272,24 +271,15 @@ export class AhoCorasick {
     }
   }
 
-  resetGroupState() {
-    if (this.lastOffsets.length < this.groupCount) {
-      this.lastOffsets = new Float64Array(this.groupCount);
-    }
-    this.lastOffsets.fill(-1, 0, this.groupCount);
-  }
-
   search(text) {
     // Atoms are byte sequences, so text handed in as a string is matched as its UTF-8 bytes.
     if (typeof text === "string") text = atomEncoder.encode(text);
 
     const results = [];
     const root = this.root;
-    const lastOffsets = this.lastOffsets;
+    const lastOffsets = new Float64Array(this.groupCount).fill(-1);
     const length = text.length;
     let node = root;
-
-    this.resetGroupState();
 
     for (let i = 0; i < length; i++) {
       const code = text[i];

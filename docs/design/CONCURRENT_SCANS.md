@@ -1,8 +1,8 @@
 # Concurrent Scans — Design
 
-**Status:** Proposal (no code changes yet)
+**Status:** Implemented (Phase 1)
 **Date:** 2026-11-30
-**Codebase:** `sekant-intercept-js` @ `c9b813c` (v1.0.4)
+**Codebase:** `sekant-intercept-js` (v1.1.0)
 **Related:** [Architecture Overview](../developer/0_GENERAL_OVERVIEW.md) · [String Filter Rules](./STRING_FILTER_RULES.md) · [Scan Output Reference](../developer/SCAN_OUTPUT_REFERENCE.md) · [Performance Profiling](../developer/PERFORMANCE_PROFILING.md)
 
 ---
@@ -472,9 +472,15 @@ module-I/O-bound workloads and guards against regressions.
 
 ## 8. Implementation plan
 
-One phase; it touches only `src/interceptScanner.mjs` and `src/ahocorasickEngine.mjs`.
+One phase; it touches `src/interceptScanner.mjs`, `src/ahocorasickEngine.mjs`, and
+`src/index.js`.
 
 ### Phase 1 — Isolation and rule-set immutability (the correctness fix)
+
+**Implemented.** The source changes are in `src/interceptScanner.mjs`, `src/ahocorasickEngine.mjs`,
+and `src/index.js`. `vitest/testConcurrentScans.test.mjs` covers concurrent filter-diagnostic
+isolation, the rule-mutation guard, and failed-compile atomicity; the other cases in §9.1 remain
+optional follow-ups.
 
 1. Add `activeScans`, `ScanInProgressError` (exported from `src/index.js`), and guards in
    `compile`, `clearRules`, `clear`.
@@ -493,7 +499,7 @@ One phase; it touches only `src/interceptScanner.mjs` and `src/ahocorasickEngine
 ### Estimated change size
 
 Roughly 100–150 changed lines in `interceptScanner.mjs` and ~10 in `ahocorasickEngine.mjs`, almost
-all mechanical parameter threading. No new files; no build changes.
+all mechanical parameter threading. One new test file; no build changes.
 
 ---
 
@@ -524,8 +530,8 @@ suite: timings are environment-dependent, so CI records them and gates only on g
 
 **Harness**
 
-- Extend [tests/benchmark.mjs](../../tests/benchmark.mjs) or add `tests/concurrencyBenchmark.mjs`
-  (run: `node tests/concurrencyBenchmark.mjs`, npm script `benchmark:concurrency`).
+- Implemented in [tests/concurrencyBenchmark.mjs](../../tests/concurrencyBenchmark.mjs)
+  (run: `npm run benchmark:concurrency`).
 - Warm up 2 runs, then take the **median of 5** timed runs per concurrency level; report mean,
   median, standard deviation, and CV.
 - Concurrency levels `K = 1, 2, 4, 8` (and one unbounded `Promise.all` run). `K = 1` is the
@@ -557,13 +563,13 @@ suite: timings are environment-dependent, so CI records them and gates only on g
 | Result equality | Every concurrent result deep-equals its serial counterpart (ties W1–W3 to T8) |
 | Memory | Typical workloads: peak delta ≤ ~15× the buffer per in-flight scan, with no monotonic growth across batches. Record a repetitive-input variant separately; candidate arrays there are data-dependent and unbounded by `maxMatches`. |
 
-**Reference results measured on the current code** (Node 26, macOS; batch of 8; same buffers):
+**Post-implementation reference results** (Node 26, macOS; batch of 8; median of 5 runs):
 
 | Workload | K=1 | K=8 | Speedup | Gate |
 |---|---|---|---|---|
-| W1 CPU, 800 strings, 1 MB | 48.2 ms | 48.4 ms | 1.00× | passes ≤1.15× |
-| W3 async custom module | 170.4 ms | 21.8 ms | 7.82× | passes ≤0.35× |
-| W2 SHA-256, 4 MB | 151.6 ms | 132.3 ms | 1.15× | recorded |
+| W1 CPU, 800 strings, 1 MB | 30.1 ms | 26.9 ms | 1.12× | passes ≤1.15× |
+| W3 async custom module | 172.6 ms | 22.2 ms | 7.77× | passes ≤0.35× |
+| W2 SHA-256, 4 MB | 87.1 ms | 76.6 ms | 1.14× | recorded |
 
 The published numbers answer the throughput question directly: for CPU-bound rules concurrency
 buys **correctness, not speed**; for module-I/O-bound rules it buys real wall-clock time; for
