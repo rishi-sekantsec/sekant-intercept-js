@@ -231,6 +231,21 @@ Two costs come with interleaving:
    library option is added.
 2. **Tail latency can worsen** — a long synchronous search blocks every other in-flight scan.
 
+**Where the per-scan multiplier comes from** (N = buffer size):
+
+| Allocation | Rough size | Notes |
+|---|---|---|
+| Caller buffer | `N` | retained for the scan |
+| Decoded text (`decodedBuffers`) | `1–2N` | `TextDecoder` output; ASCII ~`N`, invalid UTF-8 ~`2N`; global `WeakMap` keyed by buffer, so it can outlive the scan while the buffer is alive |
+| Hex conversion | 0 or ~`20–35N` transient | only when a hex matcher runs: `Array.from(data).map(toHex).join("")` materializes an SMI array, an array of N short strings, then the `2N` result |
+| Candidate/match arrays | data-dependent | one AC candidate per occurrence (~50–70 bytes each), plus verification copies; a repetitive input can dominate |
+| PE/ELF parsing + hashes | ~`1–2N` transient | section views; WebCrypto native copies; `hash.md5` copies the buffer via `ArrayBuffer.slice` |
+| Filter caches | `O(candidates)` | key strings plus `subarray` views; views retain the parent buffer, no per-entry copy |
+| Returned matches | `O(matches)` | lives until the caller drops the result |
+
+Typical non-hex scans land around 8–12× and hex-heavy or highly repetitive inputs can exceed that;
+W4 measures both.
+
 Reference measurement (Node 26, macOS; median of 5, batch of 8 scans, using stateless modules as
 assumed by the design):
 
@@ -540,7 +555,7 @@ suite: timings are environment-dependent, so CI records them and gates only on g
 | W3 speedup at K=8 | `T(8) ≤ 0.35 × T(1)` (≥2.9×; a 20 ms async delay dominates N small scans) |
 | W2 speedup at K=8 | Recorded, not hard-gated: flag only if `T(8) > 1.20 × T(1)` (regression) |
 | Result equality | Every concurrent result deep-equals its serial counterpart (ties W1–W3 to T8) |
-| Memory | Peak delta ≤ ~15× the buffer size per in-flight scan (consistent with §3’s working set) and no monotonic growth across repeated batches |
+| Memory | Typical workloads: peak delta ≤ ~15× the buffer per in-flight scan, with no monotonic growth across batches. Record a repetitive-input variant separately; candidate arrays there are data-dependent and unbounded by `maxMatches`. |
 
 **Reference results measured on the current code** (Node 26, macOS; batch of 8; same buffers):
 
@@ -567,7 +582,7 @@ extra allocation — the AC scratch and per-scan caches are the first places to 
 | `getTiming()` under concurrency | Returns whichever scan finished last | Existing semantics; no new API |
 | No worker parallelism | Concurrency still runs CPU work on one thread | Out of scope; separate future proposal |
 | CPU-bound throughput | Concurrency does not reduce CPU time; expect parity | Measured by W1; gate at ≤1.15× serial |
-| Peak memory with K scans | Each in-flight scan holds ~8–12× its buffer (existing per-scan allocations) | Caller-controlled K; measured by W4; document the working-set size |
+| Peak memory with K scans | Typically ~8–12× the buffer per in-flight scan; candidate/match arrays are data-dependent and can exceed it | Caller-controlled K; W4 measures typical and repetitive inputs; document the working-set size |
 | Tail latency | A long synchronous search blocks all in-flight scans | Inherent to one thread; document; real parallelism needs workers (out of scope) |
 
 ---
@@ -618,6 +633,7 @@ either handled above or called out for a follow-up.
 | R6 | `getTiming()` remains last-completed-wins under concurrency. | Documented (§6.8, §10). No new API. |
 | R7 | Rule-mutation guard covers rules only; `setModules`, `setMaxFileSize`, and `maxMatches` are caller responsibilities. | Intentional scope (G5/D5). Modules/file size snapshot; `maxMatches` documented (R3). |
 | R8 | `CommonInterceptScanner.updateRules()` calls `scanner.clear()` + `compile()`. Under the rule-mutation guard, a reload that races an in-flight scan throws; `scanData()` swallows `loadRules()` errors and continues with the previously compiled rules, retrying on a later call. | **Accepted:** no stale half-updated rule set. The extension can serialize/retry reloads later if immediate application is needed. |
+| R9 | AC candidate and match accumulation is data-dependent: `AhoCorasick.search()` emits one candidate per occurrence and the per-string `maxMatches` pruning does not cap AC candidates. Repetitive input can dominate memory. | Not a concurrency bug; measure a repetitive-input variant. A candidate cap is a separate follow-up. |
 
 ---
 
