@@ -45,6 +45,10 @@ import { isValidModuleName } from "./interceptCustomModules.mjs";
  */
 export const MAX_FILTER_RULE_BUFFER_SIZE = 4096;
 
+// Generate extra AC candidates beyond the output cap so regex literal-prefix false positives do
+// not prematurely exhaust the candidate budget.
+const AC_CANDIDATE_CAP_FACTOR = 5;
+
 const FILTER_MODULE_BUILTINS = new Set(["string", "time", "math", "hash"]);
 
 function hasRejectFilters(strDef) {
@@ -340,6 +344,7 @@ export class InterceptScanner {
   async buildStringMatches(verifiedCandidates, rules, data, metadata = {}, state) {
     const ruleMatches = {};
     const rulesById = new Map(rules.map((rule) => [rule.id, rule]));
+    const maxMatches = this.maxMatches;
 
     // Initialize match structure for each rule
     for (const rule of rules) {
@@ -386,7 +391,9 @@ export class InterceptScanner {
         if (keptMatches.length === 0) continue;
 
         // Has detailed match information
-        const prunedList = keptMatches.length > this.maxMatches ? keptMatches.slice(0, this.maxMatches) : keptMatches;
+        const remaining = maxMatches - matchInfo.count;
+        if (remaining <= 0) continue;
+        const prunedList = keptMatches.length > remaining ? keptMatches.slice(0, remaining) : keptMatches;
         matchInfo.matched = true;
         matchInfo.count += prunedList.length;
         matchInfo.matches.push(...prunedList);
@@ -396,6 +403,7 @@ export class InterceptScanner {
         // }
       } else {
         // Simple match
+        if (matchInfo.count >= maxMatches) continue;
         matchInfo.matched = true;
         matchInfo.count += 1;
         matchInfo.matches.push({
@@ -437,7 +445,9 @@ export class InterceptScanner {
           matches = await this.filterMatches(strDef, matches, data, metadata, { ruleName: rule.name, varName }, state);
         }
         if (matches && matches.length > 0) {
-          const prunedList = matches.length > this.maxMatches ? matches.slice(0, this.maxMatches) : matches;
+          const remaining = maxMatches - matchInfo.count;
+          if (remaining <= 0) continue;
+          const prunedList = matches.length > remaining ? matches.slice(0, remaining) : matches;
           matchInfo.matched = true;
           matchInfo.count += prunedList.length;
           if (matchInfo.matches.length === 0) {
@@ -1219,7 +1229,10 @@ export class InterceptScanner {
     }
 
     const acSearchStart = timingEnabled ? tracker.now() : 0;
-    const candidates = this.ac.search(data);
+    const candidateCap = Number.isFinite(this.maxMatches)
+      ? Math.max(0, this.maxMatches * AC_CANDIDATE_CAP_FACTOR)
+      : Infinity;
+    const candidates = this.ac.search(data, candidateCap);
     if (timingEnabled && scanTiming) {
       tracker.accumulateStep(scanTiming.steps, "acSearch", tracker.now() - acSearchStart);
     }

@@ -1,6 +1,6 @@
 # Performance Optimization — Scan Memory Usage
 
-**Status:** Proposal
+**Status:** Implemented — AC candidate cap set to `maxMatches × 5`
 **Date:** 2026-11-30
 **Scope:** Per-scan memory usage, especially Aho-Corasick candidate accumulation
 **Related:** [Concurrent Scans](./CONCURRENT_SCANS.md) · [String Matching Engine](../developer/STRING_MATCHING_ENGINE.md) · [Scan Output Reference](../developer/SCAN_OUTPUT_REFERENCE.md) · [Performance Profiling](../developer/PERFORMANCE_PROFILING.md)
@@ -26,6 +26,10 @@ exhausted a 4 GB heap.
 
 The core fix is to make `maxMatches` a real per-string cap at the point candidates are produced
 and accumulated, not only in the matcher implementations.
+
+**Implemented:** AC candidates are capped at `maxMatches × 5` per string, and result accumulation
+is capped at `maxMatches`. The 5× budget gives verification room for regex literal-prefix false
+positives without allowing candidate memory to grow with the input.
 
 ---
 
@@ -130,6 +134,38 @@ but not to this simple AC path. The result is an unbounded returned result.
 matches are currently uncapped. This fix brings the implementation in line with the output
 documentation.
 
+### 3.3 How YARA handles this
+
+YARA does **not** materialize the AC candidate stream. In
+[`libyara/scanner.c`](https://github.com/VirusTotal/yara/blob/master/libyara/scanner.c), each
+atom hit immediately calls `yr_scan_verify_match()`; only verified matches reach
+`libyara/scan.c` and `_yr_scan_add_match_to_list()`. Raw AC hits are therefore transient and do
+not grow an O(buffer length) candidate array.
+
+YARA does apply a hard cap, but on **verified matches per string**:
+
+- [`libyara/include/yara/limits.h`](https://github.com/VirusTotal/yara/blob/master/libyara/include/yara/limits.h)
+  defines `YR_MAX_STRING_MATCHES` as `1_000_000`.
+- `_yr_scan_add_match_to_list()` returns `ERROR_TOO_MANY_MATCHES` when the per-string match list
+  is full.
+- `yr_scan_verify_match()` converts that into `CALLBACK_MSG_TOO_MANY_MATCHES`. If the callback
+  returns `CALLBACK_CONTINUE`, YARA temporarily disables that string and continues; otherwise the
+  scan aborts with `ERROR_TOO_MANY_MATCHES`.
+- The CLI prints “too many matches for … results for this rule may be incorrect” and continues by
+  default; `--ignore-warnings` suppresses it and `--fail-on-warnings` aborts.
+- `YR_SLOW_STRING_MATCHES` (`600_000`) triggers a `CALLBACK_MSG_TOO_SLOW_SCANNING` warning before
+  the hard cap.
+
+YARA also marks strings as single-match by default and clears that flag when `#`, `@`, or `!`
+operators require all matches. `SCAN_FLAGS_FAST_MODE` (`yara -f`) uses that flag to skip later
+hits after the first match; normal mode still retains verified matches up to the cap.
+
+**Implication for Intercept:** YARA’s 1,000,000 cap is a high hard safety limit on *verified*
+matches, not a raw AC-candidate cap. Intercept’s `maxMatches` (default 100) is already a much
+smaller output limit, so capping verified matches at `maxMatches` is closest to YARA semantics.
+Capping raw candidates first is simpler and bounds memory sooner, but can create false negatives
+for regex literal-prefix false positives; see §4.4.
+
 ---
 
 ## 4. Fix proposal
@@ -151,19 +187,23 @@ The input buffer, transient regex decode, and transient hex conversion remain se
 Pass the per-string limit into `AhoCorasick.search()` and stop adding candidates once that
 string has reached the cap.
 
-Recommended implementation detail: assign each `(rule.id, varName)` pair a numeric
-`stringId` while building the automaton, and carry it on every trie output. Then the search loop
-can use a `Uint32Array(stringCount)` counter without allocating a key string per candidate:
+Implemented detail: each `(rule.id, varName)` pair gets a numeric `stringId` while building the
+automaton, carried on every trie output. The search loop uses a `Uint32Array(stringCount)` counter
+without allocating a key string per candidate:
 
 ```js
-search(text, maxMatches = Infinity) {
+search(text, candidateCap = Infinity) {
   // ...
-  const counts = new Uint32Array(this.stringCount);
+  const counts = Number.isFinite(candidateCap)
+    ? new Uint32Array(this.stringCount)
+    : null;
 
   // ...
-  const stringId = output.stringId;
-  if (maxMatches !== Infinity && counts[stringId] >= maxMatches) continue;
-  counts[stringId] += 1;
+  if (counts !== null) {
+    if (counts[output.stringId] >= candidateCap) continue;
+    counts[output.stringId] += 1;
+  }
+
   results.push({ ... });
 }
 ```
@@ -171,8 +211,9 @@ search(text, maxMatches = Infinity) {
 This caps raw candidates per string, not per pattern. A string that expands into multiple patterns
 (wide, base64, XOR, or other variants) still cannot exceed the configured cap in total.
 
-`search(text)` without a limit should retain the current behavior for direct callers/tests. The
-scanner passes `this.maxMatches` at scan time.
+`search(text)` without a limit retains the current behavior for direct callers/tests. The scanner
+passes `this.maxMatches * AC_CANDIDATE_CAP_FACTOR` at scan time, where
+`AC_CANDIDATE_CAP_FACTOR` is **5**.
 
 Optional early-exit: track how many strings have reached the cap and stop scanning when all have.
 This avoids scanning the rest of a repetitive buffer after the relevant output is already
@@ -210,50 +251,23 @@ matches many times but only later candidates satisfy the full regex. Text litera
 verify exactly at the candidate offset, so their risk is low. Regex literal prefixes can produce
 false candidates.
 
-Two implementation options:
+**Implemented choice: Option A with 5× overfetch.** The scanner generates up to
+`maxMatches × 5` raw candidates per string, then verifies them. This gives verification room to
+discard false prefix hits without allowing unbounded candidate memory. The returned result is
+still capped at `maxMatches`.
 
-**Option A — simple candidate cap (minimal change)**
+Residual risk: if more than 5× `maxMatches` prefix hits fail verification before the first real
+match, the real match is missed. This is accepted for now. The new test covers the intended case
+(4 false prefix hits followed by a real match at `maxMatches = 1`). If this residual risk becomes
+unacceptable, the follow-up is verify-while-searching: emit candidates as a generator or callback,
+verify each before counting it, and stop after `maxMatches` verified matches. A generator has
+per-candidate overhead; benchmark it before switching.
 
-Cap candidates before verification. This bounds memory with a small change, but a string whose
-first `maxMatches` prefix candidates fail verification may miss a later real match. Record a
-diagnostic when the cap is hit so callers can detect truncation.
+### 4.5 Observable behavior and follow-ups
 
-**Option B — verify while searching (correct semantics)**
-
-Expose AC candidates as a generator, or accept a candidate callback, and verify each candidate
-before counting it against the per-string cap. Stop after `maxMatches` **verified** matches:
-
-```text
-for each AC candidate:
-  verify candidate
-  if not a match: continue
-  if verified count for string == maxMatches: skip/stop
-  keep verified candidate
-```
-
-This is the recommended long-term behavior if regex false negatives are unacceptable. It is more
-code because verification moves into the candidate-consumption loop, but it preserves `maxMatches`
-as “the first N verified matches” rather than “the first N prefix hits.”
-
-A generator has per-candidate overhead; benchmark it against the current `search()` before
-choosing it. A callback that returns a keep/drop decision may be cheaper.
-
-### 4.5 Step 4 — Diagnostics and observable behavior
-
-When a string hits the cap, add one diagnostic per string to the per-scan diagnostics, for example:
-
-```js
-{
-  code: "match-cap-reached",
-  severity: "info",
-  rule: rule.name,
-  string: varName,
-  message: `String ${varName} in rule "${rule.name}" reached maxMatches (${maxMatches}); additional matches were not recorded`,
-}
-```
-
-This is important because the result is intentionally truncated. Do not emit one diagnostic per
-occurrence.
+A `match-cap-reached` diagnostic is a sensible follow-up, but is not implemented in this change.
+The cap is currently observable through `count`/`matches`/`offsets`; do not emit one diagnostic
+per occurrence when it is added.
 
 Behavior changes to document:
 
@@ -275,7 +289,7 @@ Behavior changes to document:
 | 2 | `maxMatches = 0` | no matches |
 | 3 | `maxMatches = 250` | cap follows the configured value |
 | 4 | Multi-pattern string (wide/base64/XOR) on repetitive input | total per string ≤ `maxMatches`, not per pattern |
-| 5 | Regex literal prefix with false prefix hits followed by a real match | Option B: real match found; Option A: document the truncation |
+| 5 | Regex literal prefix with 4 false hits followed by a real match at `maxMatches = 1` | implemented: real match found using the 5× candidate budget |
 | 6 | Hex and prefixless regex after the change | existing caps remain intact |
 | 7 | Normal mixed rules | results identical to the pre-change output |
 | 8 | `maxMatches` changed after compile | new value is used on the next scan |
@@ -326,22 +340,37 @@ changing output.
 
 ### 6.3 Fallback matcher limits
 
-Hex and prefixless regex matchers already stop at `maxMatches`, but the surrounding result
-builder should still use the shared remaining-cap logic from §4.3 so all paths behave identically.
+Hex and prefixless regex matchers already stop at `maxMatches`, and the result builder now uses
+the shared remaining-cap logic from §4.3 so all paths behave identically.
 
 ---
 
-## 7. Recommendation
+## 7. Implemented result
 
-Implement the AC cap and the `buildStringMatches()` cap together. They are the smallest change that
-eliminates the observed OOM and the `~65–70×` repetitive-input usage.
+The AC candidate cap and the `buildStringMatches()` cap are implemented together:
 
-Start with **Option A** for the smallest memory fix, but add the truncation diagnostic and the
-false-prefix regression test. If the regex false-negative trade-off is unacceptable, implement
-**Option B** (verify inline or via a generator) before shipping the cap as the public behavior.
+- `AhoCorasick.search()` caps raw candidates per string at `maxMatches × 5`.
+- `buildStringMatches()` caps `count`, `matches`, and `offsets` per string at `maxMatches`.
+- The new match-cap tests cover literal text, `maxMatches` changes, `maxMatches = 0`, and a regex
+  literal-prefix case with false hits before the real match.
 
-The 10× estimate should be removed from the design assumptions. The realistic statement is:
+GC-stabilized verification of the repetitive-input case:
+
+| Buffer | Before (live Intercept) | After (live Intercept) |
+|---|---:|---:|
+| 1 MB | ~68 MB | ~0.08 MB |
+| 4 MB | ~259 MB | ~0.08 MB |
+| 16 MB | OOM at 4 GB heap | ~0.08 MB |
+
+Each capped scan still reports `count = 100` with 100 matches and offsets; memory no longer scales
+with the number of occurrences.
+
+Residual risk: a regex literal-prefix string with more than 5× `maxMatches` failed prefix hits
+before the first real match can still miss that match. Verify-while-searching remains the
+follow-up if that trade-off becomes unacceptable.
+
+The 10× estimate is superseded. The realistic statement is:
 
 > Per-scan live memory is dominated by the caller buffer for ordinary literal scans, by retained
-> decoded text for regex scans, and by uncaught AC candidate/match accumulation for repetitive
-> inputs. The latter must be bounded by `maxMatches`.
+> decoded text for regex scans, and by AC candidate/match accumulation for repetitive inputs. The
+> latter is now bounded by `maxMatches × 5` candidates and `maxMatches` output matches per string.

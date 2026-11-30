@@ -258,8 +258,8 @@ Measured on Node 26/macOS in isolated processes: warm up, force GC, allocate the
 scan while retaining the returned result, then force GC again; report
 `heapUsed + arrayBuffers` deltas and exclude process RSS. Hex is live-cheap after GC but still
 allocates heavily transiently: 1/4/16 MB buffers expanded `heapTotal` by ~46/61/61 MB. The
-repetitive case is retained returned-result data and is not capped by `maxMatches` on the simple
-match path.
+repetitive row measures the pre-fix behavior; it is now capped at `maxMatches × 5` candidates and
+`maxMatches` returned matches per string (see [Performance Optimization](./PERFORMANCE_OPTIMIZATION.md)).
 
 Reference measurement (Node 26, macOS; median of 5, batch of 8 scans, using stateless modules as
 assumed by the design):
@@ -576,7 +576,7 @@ suite: timings are environment-dependent, so CI records them and gates only on g
 | W3 speedup at K=8 | `T(8) ≤ 0.35 × T(1)` (≥2.9×; a 20 ms async delay dominates N small scans) |
 | W2 speedup at K=8 | Recorded, not hard-gated: flag only if `T(8) > 1.20 × T(1)` (regression) |
 | Result equality | Every concurrent result deep-equals its serial counterpart (ties W1–W3 to T8) |
-| Memory | Typical workloads: peak delta ≤ ~15× the buffer per in-flight scan, with no monotonic growth across batches. Record a repetitive-input variant separately; candidate arrays there are data-dependent and unbounded by `maxMatches`. |
+| Memory | Typical workloads: peak delta ≤ ~15× the buffer per in-flight scan, with no monotonic growth across batches. Record a repetitive-input variant separately; candidate arrays are bounded by `maxMatches × 5` and returned matches by `maxMatches`. |
 
 **Post-implementation reference results** (Node 26, macOS; batch of 8; median of 5 runs):
 
@@ -603,7 +603,7 @@ extra allocation — the AC scratch and per-scan caches are the first places to 
 | `getTiming()` under concurrency | Returns whichever scan finished last | Existing semantics; no new API |
 | No worker parallelism | Concurrency still runs CPU work on one thread | Out of scope; separate future proposal |
 | CPU-bound throughput | Concurrency does not reduce CPU time; expect parity | Measured by W1; gate at ≤1.15× serial |
-| Peak memory with K scans | Typically ~8–12× the buffer per in-flight scan; candidate/match arrays are data-dependent and can exceed it | Caller-controlled K; W4 measures typical and repetitive inputs; document the working-set size |
+| Peak memory with K scans | Live usage is workload-dependent: ~1× the buffer for literal scans, ~2.9× for regex, and bounded by `maxMatches` for repetitive input after the AC cap | Caller-controlled K; W4 measures typical and repetitive inputs; document the working-set size |
 | Tail latency | A long synchronous search blocks all in-flight scans | Inherent to one thread; document; real parallelism needs workers (out of scope) |
 
 ---
@@ -654,7 +654,7 @@ either handled above or called out for a follow-up.
 | R6 | `getTiming()` remains last-completed-wins under concurrency. | Documented (§6.8, §10). No new API. |
 | R7 | Rule-mutation guard covers rules only; `setModules`, `setMaxFileSize`, and `maxMatches` are caller responsibilities. | Intentional scope (G5/D5). Modules/file size snapshot; `maxMatches` documented (R3). |
 | R8 | `CommonInterceptScanner.updateRules()` calls `scanner.clear()` + `compile()`. Under the rule-mutation guard, a reload that races an in-flight scan throws; `scanData()` swallows `loadRules()` errors and continues with the previously compiled rules, retrying on a later call. | **Accepted:** no stale half-updated rule set. The extension can serialize/retry reloads later if immediate application is needed. |
-| R9 | AC candidate and match accumulation is data-dependent: `AhoCorasick.search()` emits one candidate per occurrence and the per-string `maxMatches` pruning does not cap simple AC matches. Measured live usage is ~65–70× the buffer for 1–4 MB repetitive input; 16 MB OOMs at a 4 GB heap. | Not a concurrency bug; the fix is specified in [Performance Optimization](./PERFORMANCE_OPTIMIZATION.md). |
+| R9 | AC candidate and match accumulation was data-dependent: `AhoCorasick.search()` emitted one candidate per occurrence and simple AC matches were not capped. Measured live usage was ~65–70× the buffer for 1–4 MB repetitive input; 16 MB OOMed at a 4 GB heap. | **Fixed:** AC candidates are capped at `maxMatches × 5` per string and result accumulation at `maxMatches`; see [Performance Optimization](./PERFORMANCE_OPTIMIZATION.md). |
 
 ---
 
