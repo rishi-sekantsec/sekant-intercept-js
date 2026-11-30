@@ -469,14 +469,20 @@ function parseFilterRule(ruleText, options = {}) {
  * so `for any s in pe.sections : (s.name == ...)` doesn't treat `s` as a module. Unknown roots are
  * kept (a custom module may be registered later) but produce a diagnostic.
  */
-function collectUsedModules(ast, { availableModules = [], filterName, diagnostics }) {
+function collectUsedModules(ast, {
+  availableModules = [],
+  filterName,
+  diagnostics,
+  allowRuleIdentifiers = false,
+  allowBinaryModules = false,
+} = {}) {
   if (!ast) return [];
 
   const loopVariables = new Set();
   const qualifiedRoots = new Set();
 
   walkAst(ast, (node) => {
-    if (node.type === 'ruleIdentifier') {
+    if (node.type === 'ruleIdentifier' && !allowRuleIdentifiers) {
       throw new Error(
         `Invalid Intercept filter rule "${filterName}": conditions cannot reference rules ("${node.name}")`
       );
@@ -503,6 +509,13 @@ function collectUsedModules(ast, { availableModules = [], filterName, diagnostic
     if (node.type === 'identifier' && typeof node.name === 'string' && node.name.includes('.')) {
       qualifiedRoots.add(node.name.split('.')[0]);
     }
+
+    // `entrypoint` is backed by either PE or ELF parsing. Register both dependencies so the
+    // scanner does not need a separate entrypoint branch; the magic check selects the parser.
+    if (allowBinaryModules && node.type === 'identifier' && node.name === 'entrypoint') {
+      qualifiedRoots.add('pe');
+      qualifiedRoots.add('elf');
+    }
   });
 
   const knownModules = new Set([...BUILTIN_MODULE_NAMES, ...availableModules]);
@@ -511,7 +524,7 @@ function collectUsedModules(ast, { availableModules = [], filterName, diagnostic
   for (const root of qualifiedRoots) {
     if (loopVariables.has(root)) continue;
 
-    if (root === 'pe' || root === 'elf') {
+    if (!allowBinaryModules && (root === 'pe' || root === 'elf')) {
       throw new Error(
         `Invalid Intercept filter rule "${filterName}": the "${root}" module is not available for candidate buffers`
       );
@@ -520,7 +533,7 @@ function collectUsedModules(ast, { availableModules = [], filterName, diagnostic
     usedModules.push(root);
 
     if (!knownModules.has(root)) {
-      diagnostics.push({
+      diagnostics?.push({
         code: 'unknown-module',
         severity: 'warning',
         message: `Filter rule "${filterName}" references unknown module "${root}"`,
@@ -587,13 +600,28 @@ export function parseYaraRule(ruleText, options = {}) {
   
   // Parse condition section
   const condition = parseCondition(ruleBody);
-  
+
+  let conditionAST = null;
+  try {
+    conditionAST = parseConditionToAST(condition, strings);
+  } catch {
+    // Invalid conditions are retried by the scanner's fallback parser.
+  }
+
+  const usedModules = collectUsedModules(conditionAST, {
+    availableModules: options.availableModules ?? [],
+    allowRuleIdentifiers: true,
+    allowBinaryModules: true,
+  });
+
   return {
     name: ruleName,
     tags,
     metadata,
     strings,
     condition,
+    conditionAST,
+    usedModules,
     private: isPrivate,
     global: isGlobal
   };

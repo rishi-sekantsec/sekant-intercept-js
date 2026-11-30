@@ -124,7 +124,7 @@ export class AhoCorasick {
   constructor(rules) {
     this.root = new Node();
     this.groupCount = 0;
-    this.lastOffsets = new Float64Array(0);
+    this.stringCount = 0;
     this.addRules(rules);
   }
 
@@ -132,11 +132,18 @@ export class AhoCorasick {
     // Collect one entry per underlying pattern; every atom variant derived from it shares a group,
     // so duplicate hits from case/XOR variants collapse into a single candidate.
     const entries = [];
+    const stringIds = new Map();
 
     for (const rule of rules) {
       const { id, strings } = rule;
       for (const varName of Object.keys(strings)) {
         const strDef = strings[varName];
+        const stringKey = `${id}:${varName}`;
+        let stringId = stringIds.get(stringKey);
+        if (stringId === undefined) {
+          stringId = this.stringCount++;
+          stringIds.set(stringKey, stringId);
+        }
 
         if (strDef.type === "text") {
           for (const patternObj of strDef.patterns ?? []) {
@@ -144,6 +151,7 @@ export class AhoCorasick {
             if (!bytes || bytes.length === 0) continue; // empty strings never match
             entries.push({
               group: this.groupCount++,
+              stringId,
               id,
               varName,
               bytes,
@@ -157,6 +165,7 @@ export class AhoCorasick {
           if (bytes.length === 0) continue;
           entries.push({
             group: this.groupCount++,
+            stringId,
             id,
             varName,
             bytes,
@@ -184,6 +193,7 @@ export class AhoCorasick {
       const atom = bytes.subarray(atomOffset, atomOffset + usedAtomLength);
       const base = {
         group: entry.group,
+        stringId: entry.stringId,
         id: entry.id,
         varName: entry.varName,
         matcher: entry.matcher,
@@ -272,24 +282,16 @@ export class AhoCorasick {
     }
   }
 
-  resetGroupState() {
-    if (this.lastOffsets.length < this.groupCount) {
-      this.lastOffsets = new Float64Array(this.groupCount);
-    }
-    this.lastOffsets.fill(-1, 0, this.groupCount);
-  }
-
-  search(text) {
+  search(text, candidateCap = Infinity) {
     // Atoms are byte sequences, so text handed in as a string is matched as its UTF-8 bytes.
     if (typeof text === "string") text = atomEncoder.encode(text);
 
     const results = [];
     const root = this.root;
-    const lastOffsets = this.lastOffsets;
+    const lastOffsets = new Float64Array(this.groupCount).fill(-1);
+    const counts = Number.isFinite(candidateCap) ? new Uint32Array(this.stringCount) : null;
     const length = text.length;
     let node = root;
-
-    this.resetGroupState();
 
     for (let i = 0; i < length; i++) {
       const code = text[i];
@@ -318,6 +320,11 @@ export class AhoCorasick {
         // non-increasing offset is always a duplicate of what this pattern already reported.
         if (offset <= lastOffsets[output.group]) continue;
         lastOffsets[output.group] = offset;
+
+        if (counts !== null) {
+          if (counts[output.stringId] >= candidateCap) continue;
+          counts[output.stringId] += 1;
+        }
 
         results.push({
           id: output.id,

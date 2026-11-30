@@ -45,6 +45,10 @@ import { isValidModuleName } from "./interceptCustomModules.mjs";
  */
 export const MAX_FILTER_RULE_BUFFER_SIZE = 4096;
 
+// Generate extra AC candidates beyond the output cap so regex literal-prefix false positives do
+// not prematurely exhaust the candidate budget.
+const AC_CANDIDATE_CAP_FACTOR = 5;
+
 const FILTER_MODULE_BUILTINS = new Set(["string", "time", "math", "hash"]);
 
 function hasRejectFilters(strDef) {
@@ -58,6 +62,34 @@ function hashBytes(bytes) {
     hash = Math.imul(hash, 0x01000193) >>> 0;
   }
   return hash;
+}
+
+/**
+ * Thrown when rules are changed while one or more scans are in flight.
+ */
+export class ScanInProgressError extends Error {
+  constructor(activeScans) {
+    super(`Cannot modify rules while ${activeScans} scan(s) are in progress`);
+    this.name = "ScanInProgressError";
+    this.code = "SCAN_IN_PROGRESS";
+    this.activeScans = activeScans;
+  }
+}
+
+/**
+ * Per-scan working state: filter caches, diagnostics, and a snapshot of the config/modules the
+ * scan started with. Nothing here lives on the scanner, so overlapping scans cannot share it.
+ */
+function createScanState(modules, autoParsePE, autoParseELF, maxFileSize) {
+  return {
+    modules: { ...(modules || {}) },
+    autoParsePE,
+    autoParseELF,
+    maxFileSize,
+    diagnostics: { oversized: new Map(), errors: new Map(), rejections: new Map() },
+    filterDecisionCache: new Map(),
+    filterModuleCache: new Map(),
+  };
 }
 
 /**
@@ -132,9 +164,7 @@ export class InterceptScanner {
     this.compiledFilterRules = [];
     this.filterIndex = new Map();
     this.filterDiagnostics = [];
-    this.filterScanDiagnostics = null;
-    this.filterDecisionCache = new Map();
-    this.filterModuleCache = new Map();
+    this.activeScans = 0;
     this.ac = null;
     this.needsCandidateDedupe = false;
     this.autoParsePE = true; // Automatically parse PE files
@@ -159,6 +189,8 @@ export class InterceptScanner {
    * @param {string} rulesText - YARA rules in text format
    */
   compile(rulesText) {
+    if (this.activeScans > 0) throw new ScanInProgressError(this.activeScans);
+
     const tracker = this.timingTracker;
     const timingEnabled = tracker?.isEnabled();
     const start = timingEnabled ? tracker.now() : 0;
@@ -168,15 +200,21 @@ export class InterceptScanner {
       availableModules: this.getAvailableModuleNames(),
       includeCaptures: this.includeCaptures,
     });
-    this.compiledFilterRules = filterGroup.rules;
-    this.filterDiagnostics = filterGroup.diagnostics || [];
-    this.compiledRules = parseYaraRuleGroup(rulesText, this.compiledRules || [], {
+    const nextFilterRules = filterGroup.rules;
+    const nextDiagnostics = filterGroup.diagnostics || [];
+    const nextRules = parseYaraRuleGroup(rulesText, [...(this.compiledRules || [])], {
       limits: this.matchLimits,
       includeCaptures: this.includeCaptures,
+      availableModules: this.getAvailableModuleNames(),
     });
-    this.validateFilterRegistry();
-    this.rebuildFilterIndex();
 
+    // Validate before publishing, so a failed compile leaves the scanner unchanged.
+    this.validateFilterRegistry(nextRules, nextFilterRules, nextDiagnostics);
+
+    this.compiledFilterRules = nextFilterRules;
+    this.filterDiagnostics = nextDiagnostics;
+    this.compiledRules = nextRules;
+    this.rebuildFilterIndex();
     this.ac = null; // Reset AC automaton to force rebuild
     this.needsCandidateDedupe = InterceptScanner.hasMultiPatternStrings(this.compiledRules);
 
@@ -199,13 +237,11 @@ export class InterceptScanner {
    * Remove all YARA rules
    */
   clearRules() {
+    if (this.activeScans > 0) throw new ScanInProgressError(this.activeScans);
     this.compiledRules = [];
     this.compiledFilterRules = [];
     this.filterIndex = new Map();
     this.filterDiagnostics = [];
-    this.filterScanDiagnostics = null;
-    this.filterDecisionCache = new Map();
-    this.filterModuleCache = new Map();
     this.ac = null;
     this.needsCandidateDedupe = false;
   }
@@ -306,9 +342,10 @@ export class InterceptScanner {
    * @param {Object} metadata - Scan metadata to pass to custom modules
    * @returns {Promise<Object>} String matches organized by rule
    */
-  async buildStringMatches(verifiedCandidates, rules, data, metadata = {}) {
+  async buildStringMatches(verifiedCandidates, rules, data, metadata = {}, state) {
     const ruleMatches = {};
     const rulesById = new Map(rules.map((rule) => [rule.id, rule]));
+    const maxMatches = this.maxMatches;
 
     // Initialize match structure for each rule
     for (const rule of rules) {
@@ -350,12 +387,14 @@ export class InterceptScanner {
           ? await this.filterMatches(strDef, candidate.matches, data, metadata, {
               ruleName: ownerRule?.name,
               varName: candidate.varName,
-            })
+            }, state)
           : candidate.matches;
         if (keptMatches.length === 0) continue;
 
         // Has detailed match information
-        const prunedList = keptMatches.length > this.maxMatches ? keptMatches.slice(0, this.maxMatches) : keptMatches;
+        const remaining = maxMatches - matchInfo.count;
+        if (remaining <= 0) continue;
+        const prunedList = keptMatches.length > remaining ? keptMatches.slice(0, remaining) : keptMatches;
         matchInfo.matched = true;
         matchInfo.count += prunedList.length;
         matchInfo.matches.push(...prunedList);
@@ -365,6 +404,7 @@ export class InterceptScanner {
         // }
       } else {
         // Simple match
+        if (matchInfo.count >= maxMatches) continue;
         matchInfo.matched = true;
         matchInfo.count += 1;
         matchInfo.matches.push({
@@ -403,10 +443,12 @@ export class InterceptScanner {
         // Run full matcher over entire data (-1 means find ALL matches, not verify at offset 0)
         let matches = strDef.type === "hex" && dataAsHexString !== null ? strDef.matcher(dataAsHexString, -1) : strDef.matcher(data, -1);
         if (hasRejectFilters(strDef) && matches && matches.length > 0) {
-          matches = await this.filterMatches(strDef, matches, data, metadata, { ruleName: rule.name, varName });
+          matches = await this.filterMatches(strDef, matches, data, metadata, { ruleName: rule.name, varName }, state);
         }
         if (matches && matches.length > 0) {
-          const prunedList = matches.length > this.maxMatches ? matches.slice(0, this.maxMatches) : matches;
+          const remaining = maxMatches - matchInfo.count;
+          if (remaining <= 0) continue;
+          const prunedList = matches.length > remaining ? matches.slice(0, remaining) : matches;
           matchInfo.matched = true;
           matchInfo.count += prunedList.length;
           if (matchInfo.matches.length === 0) {
@@ -429,20 +471,20 @@ export class InterceptScanner {
    * Reject filter registry / gate helpers
    */
 
-  validateFilterRegistry() {
-    const ruleNames = new Set(this.compiledRules.map((rule) => rule.name));
-    for (const filter of this.compiledFilterRules) {
+  validateFilterRegistry(rules = this.compiledRules, filterRules = this.compiledFilterRules, diagnostics = this.filterDiagnostics) {
+    const ruleNames = new Set(rules.map((rule) => rule.name));
+    for (const filter of filterRules) {
       if (ruleNames.has(filter.name)) {
         throw new Error(`Filter rule "${filter.name}" collides with a rule of the same name`);
       }
     }
 
-    const filterNames = new Set(this.compiledFilterRules.map((filter) => filter.name));
-    for (const rule of this.compiledRules) {
+    const filterNames = new Set(filterRules.map((filter) => filter.name));
+    for (const rule of rules) {
       for (const [varName, strDef] of Object.entries(rule.strings || {})) {
         for (const filterName of [...(strDef.reject ?? []), ...(strDef.rejectCapture ?? [])]) {
           if (!filterNames.has(filterName)) {
-            this.filterDiagnostics.push({
+            diagnostics.push({
               code: "unknown-filter-rule",
               severity: "warning",
               message: `String ${varName} in rule "${rule.name}" references unknown filter rule "${filterName}"`,
@@ -474,31 +516,18 @@ export class InterceptScanner {
     return [...names];
   }
 
-  ensureFilterScanDiagnostics() {
-    if (!this.filterScanDiagnostics) {
-      this.filterScanDiagnostics = { oversized: new Map(), errors: new Map(), rejections: new Map() };
-    }
-    return this.filterScanDiagnostics;
-  }
-
-  resetFilterScanState() {
-    this.filterScanDiagnostics = { oversized: new Map(), errors: new Map(), rejections: new Map() };
-    this.filterDecisionCache = new Map();
-    this.filterModuleCache = new Map();
-  }
-
-  async filterMatches(strDef, matches, data, metadata, context = {}) {
+  async filterMatches(strDef, matches, data, metadata, context = {}, state) {
     if (!hasRejectFilters(strDef)) return matches;
 
     const kept = [];
     for (const match of matches) {
-      if (await this.isRejectedMatch(strDef, match, data, metadata, context)) continue;
+      if (await this.isRejectedMatch(strDef, match, data, metadata, context, state)) continue;
       kept.push(match);
     }
     return kept;
   }
 
-  async isRejectedMatch(strDef, match, data, metadata, { ruleName, varName } = {}) {
+  async isRejectedMatch(strDef, match, data, metadata, { ruleName, varName } = {}, state) {
     const entries = [
       ...(strDef?.reject ?? []).map((name) => ({ name, capture: false })),
       ...(strDef?.rejectCapture ?? []).map((name) => ({ name, capture: true })),
@@ -508,7 +537,7 @@ export class InterceptScanner {
     const length = match?.length ?? 0;
     if (length <= 0) return false;
 
-    const diagnostics = this.ensureFilterScanDiagnostics();
+    const diagnostics = state.diagnostics;
 
     if (length > MAX_FILTER_RULE_BUFFER_SIZE) {
       const key = `${ruleName}:${varName}:${match.offset}:${length}`;
@@ -536,7 +565,7 @@ export class InterceptScanner {
         ? new TextEncoder().encode(match.capture)
         : fullBuffer;
 
-      if (await this.getFilterDecision(filter, buffer, metadata)) {
+      if (await this.getFilterDecision(filter, buffer, metadata, state)) {
         diagnostics.rejections.set(filterName, (diagnostics.rejections.get(filterName) ?? 0) + 1);
         return true;
       }
@@ -545,27 +574,27 @@ export class InterceptScanner {
     return false;
   }
 
-  async getFilterDecision(filter, buffer, metadata) {
+  async getFilterDecision(filter, buffer, metadata, state) {
     const cacheKey = `${filter.name}:${buffer.length}:${hashBytes(buffer)}`;
-    const cached = this.filterDecisionCache.get(cacheKey);
+    const cached = state.filterDecisionCache.get(cacheKey);
     if (cached && cached.buffer.length === buffer.length && cached.buffer.every((byte, i) => byte === buffer[i])) {
       return cached.rejected;
     }
 
-    const rejected = await this.evaluateFilterRule(filter, buffer, metadata);
-    this.filterDecisionCache.set(cacheKey, { buffer, rejected });
+    const rejected = await this.evaluateFilterRule(filter, buffer, metadata, state);
+    state.filterDecisionCache.set(cacheKey, { buffer, rejected });
     return rejected;
   }
 
-  async evaluateFilterRule(filter, buffer, metadata = {}) {
+  async evaluateFilterRule(filter, buffer, metadata = {}, state) {
     try {
       const stringMatches = this.matchFilterStrings(filter, buffer);
-      const modules = await this.createFilterModules(filter, buffer, metadata);
+      const modules = await this.createFilterModules(filter, buffer, metadata, state);
       const scanFacts = createScanFacts(buffer, stringMatches, modules, {
         entrypoint: 0,
         filesize: buffer.length,
         isFileSizeCapped: false,
-        maxFileSize: this.maxFileSize,
+        maxFileSize: state.maxFileSize,
         matchedRules: {},
         metadata: { ruleName: filter.name },
       });
@@ -582,7 +611,7 @@ export class InterceptScanner {
 
       return (await evaluateCondition(ast, scanFacts)) === true;
     } catch (error) {
-      this.recordFilterError(filter.name, error);
+      this.recordFilterError(filter.name, error, state);
       return false;
     }
   }
@@ -600,7 +629,7 @@ export class InterceptScanner {
         const matches = strDef.matcher(buffer, -1);
         stringMatches[varName] = Array.isArray(matches) ? matches : [];
       } catch (error) {
-        this.recordFilterError(filter.name, error);
+        this.recordFilterError(filter.name, error, state);
         stringMatches[varName] = [];
       }
     }
@@ -608,10 +637,10 @@ export class InterceptScanner {
     return stringMatches;
   }
 
-  async createFilterModules(filter, buffer, metadata = {}) {
+  async createFilterModules(filter, buffer, metadata = {}, state) {
     const modules = {
-      string: this.modules.string,
-      time: this.modules.time,
+      string: state.modules.string,
+      time: state.modules.time,
       math: createMathModule(buffer),
       hash: createHashModule(buffer),
     };
@@ -621,7 +650,7 @@ export class InterceptScanner {
 
     // Custom modules are resolved by their `getName()` keyword, not their registration key.
     const customModules = new Map();
-    for (const moduleValue of Object.values(this.modules || {})) {
+    for (const moduleValue of Object.values(state.modules || {})) {
       if (typeof moduleValue?.getName === "function") {
         customModules.set(moduleValue.getName(), moduleValue);
       }
@@ -634,8 +663,9 @@ export class InterceptScanner {
       if (!moduleValue) continue;
 
       const cacheKey = `${moduleName}:${buffer.length}:${hashBytes(buffer)}`;
-      if (this.filterModuleCache.has(cacheKey)) {
-        modules[moduleName] = this.filterModuleCache.get(cacheKey);
+      const cached = state.filterModuleCache.get(cacheKey);
+      if (cached && cached.buffer.length === buffer.length && cached.buffer.every((byte, i) => byte === buffer[i])) {
+        modules[moduleName] = cached.moduleObject;
         continue;
       }
 
@@ -655,15 +685,15 @@ export class InterceptScanner {
         moduleObject = moduleValue.createModule(interimResults);
       }
 
-      this.filterModuleCache.set(cacheKey, moduleObject);
+      state.filterModuleCache.set(cacheKey, { buffer, moduleObject });
       modules[moduleName] = moduleObject;
     }
 
     return modules;
   }
 
-  recordFilterError(filterName, error) {
-    const diagnostics = this.ensureFilterScanDiagnostics();
+  recordFilterError(filterName, error, state) {
+    const diagnostics = state.diagnostics;
     const message = error?.message ?? String(error);
     const key = `${filterName}:${message}`;
     if (diagnostics.errors.has(key)) return;
@@ -676,13 +706,13 @@ export class InterceptScanner {
     });
   }
 
-  attachResultDiagnostics(results) {
+  attachResultDiagnostics(results, state) {
     const diagnostics = [...this.filterDiagnostics];
 
-    if (this.filterScanDiagnostics) {
-      diagnostics.push(...this.filterScanDiagnostics.errors.values());
-      diagnostics.push(...this.filterScanDiagnostics.oversized.values());
-      for (const [filterName, count] of this.filterScanDiagnostics.rejections) {
+    if (state?.diagnostics) {
+      diagnostics.push(...state.diagnostics.errors.values());
+      diagnostics.push(...state.diagnostics.oversized.values());
+      for (const [filterName, count] of state.diagnostics.rejections) {
         diagnostics.push({
           code: "filter-rejection-count",
           severity: "info",
@@ -713,12 +743,20 @@ export class InterceptScanner {
    * @returns {Promise<Array>} Matched filter rules
    */
   async scanFilterRules(data, metadata = {}, ruleNames = []) {
+    this.activeScans += 1;
+    try {
+      return await this._scanFilterRules(data, metadata, ruleNames);
+    } finally {
+      this.activeScans -= 1;
+    }
+  }
+
+  async _scanFilterRules(data, metadata = {}, ruleNames = []) {
     if (typeof data === "string") {
       data = new TextEncoder().encode(data);
     }
 
-    this.resetFilterScanState();
-
+    const state = createScanState(this.modules, this.autoParsePE, this.autoParseELF, this.maxFileSize);
     const matchedRules = [];
 
     for (const filterName of Array.isArray(ruleNames) ? ruleNames : []) {
@@ -730,12 +768,12 @@ export class InterceptScanner {
 
       try {
         const stringMatches = this.matchFilterStrings(filter, data);
-        const modules = await this.createFilterModules(filter, data, metadata);
+        const modules = await this.createFilterModules(filter, data, metadata, state);
         scanFacts = createScanFacts(data, stringMatches, modules, {
           entrypoint: 0,
           filesize: data.length,
-          isFileSizeCapped: data.length >= this.maxFileSize,
-          maxFileSize: this.maxFileSize,
+          isFileSizeCapped: data.length >= state.maxFileSize,
+          maxFileSize: state.maxFileSize,
           matchedRules: {},
           metadata: { ruleName: filter.name },
         });
@@ -752,7 +790,7 @@ export class InterceptScanner {
 
         matched = (await evaluateCondition(ast, scanFacts)) === true;
       } catch (error) {
-        this.recordFilterError(filter.name, error);
+        this.recordFilterError(filter.name, error, state);
         matched = false;
       }
 
@@ -776,7 +814,7 @@ export class InterceptScanner {
       }
     }
 
-    return this.attachResultDiagnostics(matchedRules);
+    return this.attachResultDiagnostics(matchedRules, state);
   }
 
   /**
@@ -788,16 +826,21 @@ export class InterceptScanner {
    * @param {Object} timingContext - Timing context for performance tracking
    * @returns {Array} Rules that matched
    */
-  async evaluateConditions(ruleMatches, rules, data, metadata = {}, timingContext = null) {
+  async evaluateConditions(ruleMatches, rules, data, metadata = {}, timingContext = null, state) {
     const matchedRules = [];
     // Track which rules have matched (for dependent rules)
     const ruleMatchStatus = {};
     const tracker = timingContext?.tracker;
     const modulesTiming = timingContext?.modules;
 
+    const requiredModules = new Set();
+    for (const rule of rules) {
+      for (const moduleName of rule.usedModules ?? []) requiredModules.add(moduleName);
+    }
+
     // Try to parse PE if auto-parse is enabled and PE module not already provided
-    let peModule = this.modules.pe;
-    if (this.autoParsePE && !peModule) {
+    let peModule = state.modules.pe;
+    if (requiredModules.has('pe') && state.autoParsePE && !peModule) {
       const start = tracker ? tracker.now() : 0;
       try {
         // Check for MZ signature
@@ -819,8 +862,8 @@ export class InterceptScanner {
     }
 
     // Try to parse ELF if auto-parse is enabled and ELF module not already provided
-    let elfModule = this.modules.elf;
-    if (this.autoParseELF && !elfModule) {
+    let elfModule = state.modules.elf;
+    if (requiredModules.has('elf') && state.autoParseELF && !elfModule) {
       const start = tracker ? tracker.now() : 0;
       try {
         // Check for ELF magic signature (0x7F 'E' 'L' 'F')
@@ -841,7 +884,7 @@ export class InterceptScanner {
 
     // Merge PE, ELF, math & hash modules with existing modules
     const modulesWithBinary = {
-      ...this.modules,
+      ...state.modules,
       ...(peModule && { pe: peModule }),
       ...(elfModule && { elf: elfModule }),
     };
@@ -858,12 +901,12 @@ export class InterceptScanner {
       tracker.accumulateModule(modulesTiming, "hash", tracker.now() - hashStart);
     }
 
-    // Initialize custom modules from this.modules
+    // Initialize custom modules from the scan's module snapshot
     // Check each module to see if it's a custom module (has getName() method and non-reserved name)
     // `modulesWithBinary` already holds the same instances under their registration keys, so the
     // collision that matters is two *custom* modules claiming one keyword — tracked separately.
     const claimedKeywords = new Set();
-    for (const [key, moduleValue] of Object.entries(this.modules)) {
+    for (const [key, moduleValue] of Object.entries(state.modules)) {
       try {
         // Check if this is a custom module by seeing if it has the custom module interface
         if (typeof moduleValue?.getName === 'function') {
@@ -874,6 +917,8 @@ export class InterceptScanner {
             console.warn(`InterceptScanner: Custom module "${moduleName}" has reserved name - skipping initialization`);
             continue;
           }
+
+          if (!requiredModules.has(moduleName)) continue;
 
           // Load module if not already loaded (lazy loading)
           if (typeof moduleValue.isLoaded === 'function' && !moduleValue.isLoaded()) {
@@ -934,6 +979,7 @@ export class InterceptScanner {
         ruleMatchStatus,
         { peModule, elfModule, modulesWithBinary },
         timingContext,
+        state,
       );
       if (result) {
         if (!rule.private) {
@@ -954,6 +1000,7 @@ export class InterceptScanner {
         ruleMatchStatus,
         { peModule, elfModule, modulesWithBinary },
         timingContext,
+        state,
       );
       if (result && !rule.private) {
         matchedRules.push(result);
@@ -979,7 +1026,7 @@ export class InterceptScanner {
     return matchedRules;
   }
 
-  async evaluateRuleCondition(ruleMatches, rule, data, ruleMatchStatus, modules = {}, timingContext = null) {
+  async evaluateRuleCondition(ruleMatches, rule, data, ruleMatchStatus, modules = {}, timingContext = null, state) {
     const { peModule, elfModule, modulesWithBinary } = modules;
     const tracker = timingContext?.tracker;
     const conditionTiming = timingContext?.condition;
@@ -991,31 +1038,35 @@ export class InterceptScanner {
 
       // Calculate filesize with cap awareness
       const actualFileSize = data.length;
-      const isFileSizeCapped = actualFileSize >= this.maxFileSize;
+      const isFileSizeCapped = actualFileSize >= state.maxFileSize;
 
       const scanFacts = createScanFacts(data, ruleMatches[rule.id], modulesWithBinary, {
         entrypoint,
         filesize: actualFileSize,
         isFileSizeCapped: isFileSizeCapped,
-        maxFileSize: this.maxFileSize,
+        maxFileSize: state.maxFileSize,
         matchedRules: ruleMatchStatus, // Pass matched rules for dependent rule evaluation
         metadata: {
           ruleName: rule.name,
         },
       });
 
-      // Parse condition to AST
-      let conditionAST;
-      const parseStart = tracker ? tracker.now() : 0;
-      try {
-        conditionAST = parseConditionToAST(rule.condition, scanFacts.strings);
-      } catch {
-        // If parsing fails, try simple evaluation
-        conditionAST = this.parseSimpleCondition(rule.condition, scanFacts.strings);
-      } finally {
-        if (tracker && conditionTiming) {
-          tracker.accumulateCondition(conditionTiming, rule.name, tracker.now() - parseStart);
+      // Parse condition to AST once per compiled rule; the AST only depends on the rule
+      // definition and its string identifiers, not on the scanned data.
+      let conditionAST = rule.conditionAST;
+      if (!conditionAST) {
+        const parseStart = tracker ? tracker.now() : 0;
+        try {
+          conditionAST = parseConditionToAST(rule.condition, scanFacts.strings);
+        } catch {
+          // If parsing fails, try simple evaluation
+          conditionAST = this.parseSimpleCondition(rule.condition, scanFacts.strings);
+        } finally {
+          if (tracker && conditionTiming) {
+            tracker.accumulateCondition(conditionTiming, rule.name, tracker.now() - parseStart);
+          }
         }
+        rule.conditionAST = conditionAST;
       }
 
       // Evaluate condition
@@ -1145,6 +1196,15 @@ export class InterceptScanner {
    * @returns {Promise<Array>} Matched rules with details
    */
   async scan(data, metadata = {}) {
+    this.activeScans += 1;
+    try {
+      return await this._scan(data, metadata);
+    } finally {
+      this.activeScans -= 1;
+    }
+  }
+
+  async _scan(data, metadata = {}) {
     const tracker = this.timingTracker;
     const timingEnabled = tracker?.isEnabled();
     const totalStart = timingEnabled ? tracker.now() : 0;
@@ -1156,7 +1216,7 @@ export class InterceptScanner {
       data = encoder.encode(data);
     }
 
-    this.resetFilterScanState();
+    const state = createScanState(this.modules, this.autoParsePE, this.autoParseELF, this.maxFileSize);
 
     if (!this.compiledRules || this.compiledRules.length === 0) {
       if (timingEnabled && scanTiming) {
@@ -1166,7 +1226,7 @@ export class InterceptScanner {
       } else if (tracker) {
         tracker.clearScan();
       }
-      return this.attachResultDiagnostics([]);
+      return this.attachResultDiagnostics([], state);
     }
 
     // Phase 1: Fast candidate detection with Aho-Corasick
@@ -1181,7 +1241,10 @@ export class InterceptScanner {
     }
 
     const acSearchStart = timingEnabled ? tracker.now() : 0;
-    const candidates = this.ac.search(data);
+    const candidateCap = Number.isFinite(this.maxMatches)
+      ? Math.max(0, this.maxMatches * AC_CANDIDATE_CAP_FACTOR)
+      : Infinity;
+    const candidates = this.ac.search(data, candidateCap);
     if (timingEnabled && scanTiming) {
       tracker.accumulateStep(scanTiming.steps, "acSearch", tracker.now() - acSearchStart);
     }
@@ -1201,7 +1264,7 @@ export class InterceptScanner {
     }
 
     const buildStart = timingEnabled ? tracker.now() : 0;
-    const ruleMatches = await this.buildStringMatches(verified, this.compiledRules, data, metadata);
+    const ruleMatches = await this.buildStringMatches(verified, this.compiledRules, data, metadata, state);
     if (timingEnabled && scanTiming) {
       tracker.accumulateStep(scanTiming.steps, "buildMatches", tracker.now() - buildStart);
     }
@@ -1217,7 +1280,7 @@ export class InterceptScanner {
       evaluateStart = tracker.now();
     }
 
-    const results = await this.evaluateConditions(ruleMatches, this.compiledRules, data, metadata, evaluationContext);
+    const results = await this.evaluateConditions(ruleMatches, this.compiledRules, data, metadata, evaluationContext, state);
 
     if (timingEnabled && scanTiming) {
       tracker.accumulateStep(scanTiming.steps, "evaluateConditions", tracker.now() - evaluateStart);
@@ -1234,7 +1297,7 @@ export class InterceptScanner {
       tracker.clearScan();
     }
 
-    return this.attachResultDiagnostics(results);
+    return this.attachResultDiagnostics(results, state);
   }
 
   /**
@@ -1283,6 +1346,7 @@ export class InterceptScanner {
    * Clear all loaded rules
    */
   clear() {
+    if (this.activeScans > 0) throw new ScanInProgressError(this.activeScans);
     this.clearRules();
     // Reset existing modules
     this.setModules(this.customModules);

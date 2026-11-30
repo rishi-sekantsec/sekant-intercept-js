@@ -1,6 +1,6 @@
 {
   "name": "sekant-intercept-js",
-  "version": "1.0.4",
+  "version": "1.1.0",
   "description": "Context-Aware YARA Runtime Detection for JavaScript Environments",
   "main": "./dist/sekant-intercept.node.mjs",
   "exports": {
@@ -36,6 +36,7 @@
     "example:advanced": "node examples/exampleBooleanLiterals.mjs && node examples/exampleConditionsMatch.mjs && node examples/exampleDependentRules.mjs && node examples/exampleCompleteIntegration.mjs && node examples/exampleFilesizeOperator.mjs",
     "build": "node build.mjs",
     "benchmark": "node tests/benchmark.mjs",
+    "benchmark:concurrency": "node tests/concurrencyBenchmark.mjs",
     "compare": "sh tests/runDirectComparison.sh",
     "prepublishOnly": "npm run build"
   },
@@ -64,6 +65,10 @@
   },
   "devDependencies": {
     "esbuild": "^0.28.1",
-    "vitest": "^4.1.10"
+    "vitest": "^5.1.2"
+  },
+  "allowScripts": {
+    "fsevents@2.3.3": true,
+    "esbuild@0.28.2": true
   }
 }
