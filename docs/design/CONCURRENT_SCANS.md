@@ -244,7 +244,8 @@ Two costs come with interleaving:
 | Returned matches | `O(matches)` | lives until the caller drops the result |
 
 The earlier “8–12× typical” estimate was not reproduced. GC-stabilized live measurements show
-that the multiplier is workload-dependent and can be both much lower and much higher:
+that the multiplier is workload-dependent and can be both much lower and much higher
+(see [Performance Optimization](./PERFORMANCE_OPTIMIZATION.md)):
 
 | Workload | Intercept live after GC | Total live after GC | Notes |
 |---|---|---|---|
@@ -653,7 +654,7 @@ either handled above or called out for a follow-up.
 | R6 | `getTiming()` remains last-completed-wins under concurrency. | Documented (§6.8, §10). No new API. |
 | R7 | Rule-mutation guard covers rules only; `setModules`, `setMaxFileSize`, and `maxMatches` are caller responsibilities. | Intentional scope (G5/D5). Modules/file size snapshot; `maxMatches` documented (R3). |
 | R8 | `CommonInterceptScanner.updateRules()` calls `scanner.clear()` + `compile()`. Under the rule-mutation guard, a reload that races an in-flight scan throws; `scanData()` swallows `loadRules()` errors and continues with the previously compiled rules, retrying on a later call. | **Accepted:** no stale half-updated rule set. The extension can serialize/retry reloads later if immediate application is needed. |
-| R9 | AC candidate and match accumulation is data-dependent: `AhoCorasick.search()` emits one candidate per occurrence and the per-string `maxMatches` pruning does not cap simple AC matches. Measured live usage is ~65–70× the buffer for 1–4 MB repetitive input; 16 MB OOMs at a 4 GB heap. | Not a concurrency bug; a candidate/match cap is a separate follow-up. |
+| R9 | AC candidate and match accumulation is data-dependent: `AhoCorasick.search()` emits one candidate per occurrence and the per-string `maxMatches` pruning does not cap simple AC matches. Measured live usage is ~65–70× the buffer for 1–4 MB repetitive input; 16 MB OOMs at a 4 GB heap. | Not a concurrency bug; the fix is specified in [Performance Optimization](./PERFORMANCE_OPTIMIZATION.md). |
 
 ---
 
