@@ -50,4 +50,45 @@ describe('AC match caps', () => {
     expect(results[0].strings.$r.count).toBe(1);
     expect(results[0].strings.$r.offsets).toEqual([12]);
   });
+
+  test('literal-prefix regex matches are capped after verification', async () => {
+    const scanner = new InterceptScanner({ maxMatches: 25 });
+    scanner.compile('rule R { strings: $r = /ab/ condition: $r }');
+
+    const results = await scanner.scan('ab'.repeat(1000));
+    const info = results[0].strings.$r;
+
+    expect(info.count).toBe(25);
+    expect(info.matches).toHaveLength(25);
+    expect(info.offsets).toHaveLength(25);
+    expect(info.offsets[0]).toBe(0);
+    expect(info.offsets.at(-1)).toBe(48);
+  });
+
+  test('maxMatches changes apply to later AC scans', async () => {
+    const scanner = new InterceptScanner();
+    scanner.compile(LITERAL_RULE);
+
+    const data = new Uint8Array(1000).fill(0x41);
+    expect((await scanner.scan(data))[0].strings.$a.count).toBe(100);
+
+    scanner.maxMatches = 7;
+    expect((await scanner.scan(data))[0].strings.$a.count).toBe(7);
+
+    scanner.maxMatches = 0;
+    expect(await scanner.scan(data)).toHaveLength(0);
+  });
+
+  test('multi-pattern strings share one per-string cap', async () => {
+    const scanner = new InterceptScanner({ maxMatches: 10 });
+    scanner.compile('rule R { strings: $a = "A" wide condition: $a }');
+
+    const data = new Uint8Array(2000);
+    for (let i = 0; i < data.length; i += 2) data[i] = 0x41;
+
+    const info = (await scanner.scan(data))[0].strings.$a;
+    expect(info.count).toBe(10);
+    expect(info.matches).toHaveLength(10);
+    expect(info.offsets).toHaveLength(10);
+  });
 });

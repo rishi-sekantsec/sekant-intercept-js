@@ -72,6 +72,47 @@ describe('used-module laziness', () => {
     expect(moduleInstance.initializedLengths).toEqual([3]);
   });
 
+  test('a module registered after compile is initialized when referenced', async () => {
+    class LaterModule extends BaseCustomModule {
+      constructor() {
+        super('later');
+        this.initializedLengths = [];
+      }
+
+      async initialize(data) {
+        this.initializedLengths.push(data.length);
+        return {};
+      }
+
+      createModule() {
+        return { ok: true };
+      }
+    }
+
+    const moduleInstance = new LaterModule();
+    const scanner = new InterceptScanner();
+    scanner.compile('rule R { condition: later.ok }');
+    scanner.setModules({ later: moduleInstance });
+
+    const results = await scanner.scan('abc');
+
+    expect(results).toHaveLength(1);
+    expect(moduleInstance.isLoaded()).toBe(true);
+    expect(moduleInstance.initializedLengths).toEqual([3]);
+  });
+
+  test('entrypoint triggers the matching binary parser', async () => {
+    const peScanner = new InterceptScanner({ timing: { enabled: true } });
+    peScanner.compile('rule UsesEntrypoint { condition: entrypoint >= 0 }');
+    await peScanner.scan(PE_SAMPLE);
+    expect(timerModules(peScanner).pe).toBeGreaterThan(0);
+
+    const elfScanner = new InterceptScanner({ timing: { enabled: true } });
+    elfScanner.compile('rule UsesEntrypoint { condition: entrypoint >= 0 }');
+    await elfScanner.scan(ELF_SAMPLE);
+    expect(timerModules(elfScanner).elf).toBeGreaterThan(0);
+  });
+
   test('PE/ELF parsing is skipped unless a rule references the module', async () => {
     const peScanner = new InterceptScanner({ timing: { enabled: true } });
     peScanner.compile('rule NoPE { strings: $a = "not-present" condition: $a }');
