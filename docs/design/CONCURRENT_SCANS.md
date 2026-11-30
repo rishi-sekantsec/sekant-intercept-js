@@ -243,8 +243,22 @@ Two costs come with interleaving:
 | Filter caches | `O(candidates)` | key strings plus `subarray` views; views retain the parent buffer, no per-entry copy |
 | Returned matches | `O(matches)` | lives until the caller drops the result |
 
-Typical non-hex scans land around 8–12× and hex-heavy or highly repetitive inputs can exceed that;
-W4 measures both.
+The earlier “8–12× typical” estimate was not reproduced. GC-stabilized live measurements show
+that the multiplier is workload-dependent and can be both much lower and much higher:
+
+| Workload | Intercept live after GC | Total live after GC | Notes |
+|---|---|---|---|
+| Literal text, no matches | `0.00N` | `1.00N` (buffer only) | No retained per-scan heap |
+| Regex with full-buffer scan | `~1.88N` | `~2.88N` | Decoded text is retained in the `decodedBuffers` WeakMap while the buffer is alive |
+| Hex string | `0.00N` | `1.00N` | Hex conversion is transient; post-GC live bytes are just the buffer |
+| Repetitive input, 1–4 MB | `~65–70N` | `~66–71N` | Unbounded AC candidate/simple-match accumulation; 16 MB OOM at a 4 GB heap |
+
+Measured on Node 26/macOS in isolated processes: warm up, force GC, allocate the buffer, force GC,
+scan while retaining the returned result, then force GC again; report
+`heapUsed + arrayBuffers` deltas and exclude process RSS. Hex is live-cheap after GC but still
+allocates heavily transiently: 1/4/16 MB buffers expanded `heapTotal` by ~46/61/61 MB. The
+repetitive case is retained returned-result data and is not capped by `maxMatches` on the simple
+match path.
 
 Reference measurement (Node 26, macOS; median of 5, batch of 8 scans, using stateless modules as
 assumed by the design):
@@ -639,7 +653,7 @@ either handled above or called out for a follow-up.
 | R6 | `getTiming()` remains last-completed-wins under concurrency. | Documented (§6.8, §10). No new API. |
 | R7 | Rule-mutation guard covers rules only; `setModules`, `setMaxFileSize`, and `maxMatches` are caller responsibilities. | Intentional scope (G5/D5). Modules/file size snapshot; `maxMatches` documented (R3). |
 | R8 | `CommonInterceptScanner.updateRules()` calls `scanner.clear()` + `compile()`. Under the rule-mutation guard, a reload that races an in-flight scan throws; `scanData()` swallows `loadRules()` errors and continues with the previously compiled rules, retrying on a later call. | **Accepted:** no stale half-updated rule set. The extension can serialize/retry reloads later if immediate application is needed. |
-| R9 | AC candidate and match accumulation is data-dependent: `AhoCorasick.search()` emits one candidate per occurrence and the per-string `maxMatches` pruning does not cap AC candidates. Repetitive input can dominate memory. | Not a concurrency bug; measure a repetitive-input variant. A candidate cap is a separate follow-up. |
+| R9 | AC candidate and match accumulation is data-dependent: `AhoCorasick.search()` emits one candidate per occurrence and the per-string `maxMatches` pruning does not cap simple AC matches. Measured live usage is ~65–70× the buffer for 1–4 MB repetitive input; 16 MB OOMs at a 4 GB heap. | Not a concurrency bug; a candidate/match cap is a separate follow-up. |
 
 ---
 
