@@ -45,6 +45,10 @@ import { isValidModuleName } from "./interceptCustomModules.mjs";
  */
 export const MAX_FILTER_RULE_BUFFER_SIZE = 4096;
 
+// Generate extra AC candidates beyond the output cap so regex literal-prefix false positives do
+// not prematurely exhaust the candidate budget.
+const AC_CANDIDATE_CAP_FACTOR = 5;
+
 const FILTER_MODULE_BUILTINS = new Set(["string", "time", "math", "hash"]);
 
 function hasRejectFilters(strDef) {
@@ -201,6 +205,7 @@ export class InterceptScanner {
     const nextRules = parseYaraRuleGroup(rulesText, [...(this.compiledRules || [])], {
       limits: this.matchLimits,
       includeCaptures: this.includeCaptures,
+      availableModules: this.getAvailableModuleNames(),
     });
 
     // Validate before publishing, so a failed compile leaves the scanner unchanged.
@@ -340,6 +345,7 @@ export class InterceptScanner {
   async buildStringMatches(verifiedCandidates, rules, data, metadata = {}, state) {
     const ruleMatches = {};
     const rulesById = new Map(rules.map((rule) => [rule.id, rule]));
+    const maxMatches = this.maxMatches;
 
     // Initialize match structure for each rule
     for (const rule of rules) {
@@ -386,7 +392,9 @@ export class InterceptScanner {
         if (keptMatches.length === 0) continue;
 
         // Has detailed match information
-        const prunedList = keptMatches.length > this.maxMatches ? keptMatches.slice(0, this.maxMatches) : keptMatches;
+        const remaining = maxMatches - matchInfo.count;
+        if (remaining <= 0) continue;
+        const prunedList = keptMatches.length > remaining ? keptMatches.slice(0, remaining) : keptMatches;
         matchInfo.matched = true;
         matchInfo.count += prunedList.length;
         matchInfo.matches.push(...prunedList);
@@ -396,6 +404,7 @@ export class InterceptScanner {
         // }
       } else {
         // Simple match
+        if (matchInfo.count >= maxMatches) continue;
         matchInfo.matched = true;
         matchInfo.count += 1;
         matchInfo.matches.push({
@@ -437,7 +446,9 @@ export class InterceptScanner {
           matches = await this.filterMatches(strDef, matches, data, metadata, { ruleName: rule.name, varName }, state);
         }
         if (matches && matches.length > 0) {
-          const prunedList = matches.length > this.maxMatches ? matches.slice(0, this.maxMatches) : matches;
+          const remaining = maxMatches - matchInfo.count;
+          if (remaining <= 0) continue;
+          const prunedList = matches.length > remaining ? matches.slice(0, remaining) : matches;
           matchInfo.matched = true;
           matchInfo.count += prunedList.length;
           if (matchInfo.matches.length === 0) {
@@ -822,9 +833,14 @@ export class InterceptScanner {
     const tracker = timingContext?.tracker;
     const modulesTiming = timingContext?.modules;
 
+    const requiredModules = new Set();
+    for (const rule of rules) {
+      for (const moduleName of rule.usedModules ?? []) requiredModules.add(moduleName);
+    }
+
     // Try to parse PE if auto-parse is enabled and PE module not already provided
     let peModule = state.modules.pe;
-    if (state.autoParsePE && !peModule) {
+    if (requiredModules.has('pe') && state.autoParsePE && !peModule) {
       const start = tracker ? tracker.now() : 0;
       try {
         // Check for MZ signature
@@ -847,7 +863,7 @@ export class InterceptScanner {
 
     // Try to parse ELF if auto-parse is enabled and ELF module not already provided
     let elfModule = state.modules.elf;
-    if (state.autoParseELF && !elfModule) {
+    if (requiredModules.has('elf') && state.autoParseELF && !elfModule) {
       const start = tracker ? tracker.now() : 0;
       try {
         // Check for ELF magic signature (0x7F 'E' 'L' 'F')
@@ -901,6 +917,8 @@ export class InterceptScanner {
             console.warn(`InterceptScanner: Custom module "${moduleName}" has reserved name - skipping initialization`);
             continue;
           }
+
+          if (!requiredModules.has(moduleName)) continue;
 
           // Load module if not already loaded (lazy loading)
           if (typeof moduleValue.isLoaded === 'function' && !moduleValue.isLoaded()) {
@@ -1033,18 +1051,22 @@ export class InterceptScanner {
         },
       });
 
-      // Parse condition to AST
-      let conditionAST;
-      const parseStart = tracker ? tracker.now() : 0;
-      try {
-        conditionAST = parseConditionToAST(rule.condition, scanFacts.strings);
-      } catch {
-        // If parsing fails, try simple evaluation
-        conditionAST = this.parseSimpleCondition(rule.condition, scanFacts.strings);
-      } finally {
-        if (tracker && conditionTiming) {
-          tracker.accumulateCondition(conditionTiming, rule.name, tracker.now() - parseStart);
+      // Parse condition to AST once per compiled rule; the AST only depends on the rule
+      // definition and its string identifiers, not on the scanned data.
+      let conditionAST = rule.conditionAST;
+      if (!conditionAST) {
+        const parseStart = tracker ? tracker.now() : 0;
+        try {
+          conditionAST = parseConditionToAST(rule.condition, scanFacts.strings);
+        } catch {
+          // If parsing fails, try simple evaluation
+          conditionAST = this.parseSimpleCondition(rule.condition, scanFacts.strings);
+        } finally {
+          if (tracker && conditionTiming) {
+            tracker.accumulateCondition(conditionTiming, rule.name, tracker.now() - parseStart);
+          }
         }
+        rule.conditionAST = conditionAST;
       }
 
       // Evaluate condition
@@ -1219,7 +1241,10 @@ export class InterceptScanner {
     }
 
     const acSearchStart = timingEnabled ? tracker.now() : 0;
-    const candidates = this.ac.search(data);
+    const candidateCap = Number.isFinite(this.maxMatches)
+      ? Math.max(0, this.maxMatches * AC_CANDIDATE_CAP_FACTOR)
+      : Infinity;
+    const candidates = this.ac.search(data, candidateCap);
     if (timingEnabled && scanTiming) {
       tracker.accumulateStep(scanTiming.steps, "acSearch", tracker.now() - acSearchStart);
     }

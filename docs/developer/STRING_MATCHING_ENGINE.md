@@ -29,7 +29,7 @@ When the rule compiler processes strings, it generates a "Matcher Object" for ea
 
 ### Limits & Defaults
 -   **Verification Scan Window**: 4096 bytes (`MAX_RE_SCAN_LIMIT`, mirroring libyara's `YR_RE_SCAN_LIMIT`). Bounds how far a literal-prefixed regex matcher searches when called with an explicit offset; a match extending past the window is not detected. Text strings are verified by a direct byte comparison and have no window. Hex strings and regexes without a literal prefix are scanned over the full buffer. Reported match `length` values are never truncated.
--   **Max Matches Per String**: 100 (`MAX_MATCHES`), configurable via the scanner's `maxMatches` option/property. Enforced for hex strings and regexes without a literal prefix; literal text matches are uncapped.
+-   **Max Matches Per String**: 100 (`MAX_MATCHES`), configurable via the scanner's `maxMatches` option/property. Enforced for all string types, including literal text and AC-backed regex prefixes. AC candidate generation is separately capped at `maxMatches × 5` per string so verification can discard false prefix hits.
 
 ### Common Structure
 All matcher objects share this interface:

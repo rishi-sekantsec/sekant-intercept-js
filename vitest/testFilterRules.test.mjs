@@ -1261,10 +1261,10 @@ await test('6.1 identical candidates share one filter verdict and one module ini
 
   await scanner.scan('abc abc');
 
-  // Main rule evaluation initializes modules once with the file (length 7). Filter evaluation runs
-  // on candidates (length 3) and should initialize once thanks to the buffer-hash cache.
+  // The normal rule does not reference the module, so only filter evaluation initializes it.
+  // Identical candidates share one filter verdict and one module init thanks to the cache.
   assertEquals(moduleInstance.initializeLengths.filter((length) => length === 3).length, 1);
-  assertEquals(moduleInstance.initializeLengths.filter((length) => length === 7).length, 1);
+  assertEquals(moduleInstance.initializeLengths.filter((length) => length === 7).length, 0);
 });
 
 await test('5.9 capture stays out of the serialized result shape', async () => {
