@@ -386,9 +386,13 @@ observed hotspots are CPU and memory costs.
 Measurements below are indicative (Node 26/macOS, timing instrumentation enabled) and are intended
 to prioritize follow-up work, not as hard gates.
 
+**Implemented since this inventory:** rule condition ASTs are now cached on the compiled rule.
+The first scan parses each rule; later scans reuse the AST. In the probe below, total scan time
+dropped from `11.9 ms` to `1.8 ms`, and condition parsing dropped from `7.2 ms` to `0 ms`.
+
 | Priority | Hotspot | Type | Evidence | Suggested follow-up |
 |---|---|---|---|---|
-| **High** | Rule condition AST is parsed per rule on every scan | CPU | 500 simple rules, 64 KB buffer: total `10.19 ms`; `evaluateConditions` `8.09 ms`; `conditionParsing` `6.16 ms` (~60%). See [`evaluateRuleCondition`](../../src/interceptScanner.mjs) and [`parseConditionToAST`](../../src/yaraConditionParser.mjs). | Cache the parsed AST on the compiled rule (compile time or first scan). The AST depends on the rule’s string keys, not on scan data. This also lets `compiledRegexCache` survive across scans. |
+| **Done** | Rule condition AST was parsed per rule on every scan | CPU | 500 simple rules, 64 KB buffer: first scan total `10.19 ms`; `evaluateConditions` `8.09 ms`; `conditionParsing` `6.16 ms` (~60%). See [`evaluateRuleCondition`](../../src/interceptScanner.mjs) and [`parseConditionToAST`](../../src/yaraConditionParser.mjs). | Implemented: cached on `rule.conditionAST`. Repeat scans now show `0 ms` parsing and total `~1.8 ms` in the same probe. |
 | **High** | PE and ELF are auto-parsed even when no rule references `pe` or `elf` | CPU | 1 KB PE: total `7.25 ms`, `modules.pe` `5.42 ms`. 512 B ELF: total `7.56 ms`, `modules.elf` `6.93 ms`; both scans used a rule with no module reference. See `evaluateConditions()` in [`interceptScanner.mjs`](../../src/interceptScanner.mjs). | Track module usage during compilation and parse PE/ELF only when at least one rule needs it, or make module access lazy. This is the largest fixed cost for binary files. |
 | **High** | Every custom module is initialized on every scan, even if unused | CPU / memory | A custom module with a 10 ms `initialize()` but no rule reference made a scan take `12.9 ms`, with `11.17 ms` attributed to that module. See the custom-module loop in [`evaluateConditions`](../../src/interceptScanner.mjs). | Reuse the `usedModules` analysis already present for filter rules, or collect used module roots for normal rules at compile time, and initialize only those modules. |
 | **High** | Hex strings build a full hex copy of the buffer | CPU / memory | 1 / 4 / 16 MB hex scans: total `91.6 / 426.6 / 1601.3 ms`; `buildMatches` was `86.9 / 414.9 / 1558.0 ms` (~95–97%). Transient `heapTotal` grew by ~46 / 61 / 61 MB. See the hex matcher in [`yaraStringMatch.mjs`](../../src/yaraStringMatch.mjs). | Replace `Array.from(data).map(toHex).join("")` with a direct/chunked byte-to-hex builder. This removes the boxed byte array and N short strings, reducing both CPU and GC churn. |
@@ -401,7 +405,7 @@ to prioritize follow-up work, not as hard gates.
 
 ### Priority recommendation
 
-If only one CPU change is made next, cache rule condition ASTs. If binary-heavy workloads matter,
-avoid eager PE/ELF parsing and unused custom-module initialization next. Hex conversion remains the
-largest single-scan CPU/GC cost for hex rules, while the regex decoded-text cache is primarily a
-memory trade-off.
+Condition AST caching is implemented. If binary-heavy workloads matter, avoid eager PE/ELF
+parsing and unused custom-module initialization next. Hex conversion remains the largest
+single-scan CPU/GC cost for hex rules, while the regex decoded-text cache is primarily a memory
+trade-off.

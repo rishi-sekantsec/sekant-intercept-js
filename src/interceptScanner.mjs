@@ -1043,18 +1043,22 @@ export class InterceptScanner {
         },
       });
 
-      // Parse condition to AST
-      let conditionAST;
-      const parseStart = tracker ? tracker.now() : 0;
-      try {
-        conditionAST = parseConditionToAST(rule.condition, scanFacts.strings);
-      } catch {
-        // If parsing fails, try simple evaluation
-        conditionAST = this.parseSimpleCondition(rule.condition, scanFacts.strings);
-      } finally {
-        if (tracker && conditionTiming) {
-          tracker.accumulateCondition(conditionTiming, rule.name, tracker.now() - parseStart);
+      // Parse condition to AST once per compiled rule; the AST only depends on the rule
+      // definition and its string identifiers, not on the scanned data.
+      let conditionAST = rule.conditionAST;
+      if (!conditionAST) {
+        const parseStart = tracker ? tracker.now() : 0;
+        try {
+          conditionAST = parseConditionToAST(rule.condition, scanFacts.strings);
+        } catch {
+          // If parsing fails, try simple evaluation
+          conditionAST = this.parseSimpleCondition(rule.condition, scanFacts.strings);
+        } finally {
+          if (tracker && conditionTiming) {
+            tracker.accumulateCondition(conditionTiming, rule.name, tracker.now() - parseStart);
+          }
         }
+        rule.conditionAST = conditionAST;
       }
 
       // Evaluate condition
