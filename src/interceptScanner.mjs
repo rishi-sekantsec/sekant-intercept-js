@@ -205,6 +205,7 @@ export class InterceptScanner {
     const nextRules = parseYaraRuleGroup(rulesText, [...(this.compiledRules || [])], {
       limits: this.matchLimits,
       includeCaptures: this.includeCaptures,
+      availableModules: this.getAvailableModuleNames(),
     });
 
     // Validate before publishing, so a failed compile leaves the scanner unchanged.
@@ -832,9 +833,14 @@ export class InterceptScanner {
     const tracker = timingContext?.tracker;
     const modulesTiming = timingContext?.modules;
 
+    const requiredModules = new Set();
+    for (const rule of rules) {
+      for (const moduleName of rule.usedModules ?? []) requiredModules.add(moduleName);
+    }
+
     // Try to parse PE if auto-parse is enabled and PE module not already provided
     let peModule = state.modules.pe;
-    if (state.autoParsePE && !peModule) {
+    if (requiredModules.has('pe') && state.autoParsePE && !peModule) {
       const start = tracker ? tracker.now() : 0;
       try {
         // Check for MZ signature
@@ -857,7 +863,7 @@ export class InterceptScanner {
 
     // Try to parse ELF if auto-parse is enabled and ELF module not already provided
     let elfModule = state.modules.elf;
-    if (state.autoParseELF && !elfModule) {
+    if (requiredModules.has('elf') && state.autoParseELF && !elfModule) {
       const start = tracker ? tracker.now() : 0;
       try {
         // Check for ELF magic signature (0x7F 'E' 'L' 'F')
@@ -911,6 +917,8 @@ export class InterceptScanner {
             console.warn(`InterceptScanner: Custom module "${moduleName}" has reserved name - skipping initialization`);
             continue;
           }
+
+          if (!requiredModules.has(moduleName)) continue;
 
           // Load module if not already loaded (lazy loading)
           if (typeof moduleValue.isLoaded === 'function' && !moduleValue.isLoaded()) {

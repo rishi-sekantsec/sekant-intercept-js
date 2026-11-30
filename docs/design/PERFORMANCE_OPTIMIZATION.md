@@ -386,15 +386,19 @@ observed hotspots are CPU and memory costs.
 Measurements below are indicative (Node 26/macOS, timing instrumentation enabled) and are intended
 to prioritize follow-up work, not as hard gates.
 
-**Implemented since this inventory:** rule condition ASTs are now cached on the compiled rule.
-The first scan parses each rule; later scans reuse the AST. In the probe below, total scan time
-dropped from `11.9 ms` to `1.8 ms`, and condition parsing dropped from `7.2 ms` to `0 ms`.
+**Implemented since this inventory:** rule condition ASTs are parsed during compilation and
+cached on the compiled rule, and normal rules now collect `usedModules` at compile time so PE,
+ELF, and custom modules are only initialized when a rule references them. In the probes below:
+
+- condition parsing dropped from `7.2 ms` to `0 ms` after the first scan (`11.9 ms` → `1.8 ms`)
+- an unused 10 ms custom module no longer runs (`12.9 ms` → `0.16 ms`)
+- PE/ELF parsing is skipped when the rule set does not reference it
 
 | Priority | Hotspot | Type | Evidence | Suggested follow-up |
 |---|---|---|---|---|
 | **Done** | Rule condition AST was parsed per rule on every scan | CPU | 500 simple rules, 64 KB buffer: first scan total `10.19 ms`; `evaluateConditions` `8.09 ms`; `conditionParsing` `6.16 ms` (~60%). See [`evaluateRuleCondition`](../../src/interceptScanner.mjs) and [`parseConditionToAST`](../../src/yaraConditionParser.mjs). | Implemented: cached on `rule.conditionAST`. Repeat scans now show `0 ms` parsing and total `~1.8 ms` in the same probe. |
-| **High** | PE and ELF are auto-parsed even when no rule references `pe` or `elf` | CPU | 1 KB PE: total `7.25 ms`, `modules.pe` `5.42 ms`. 512 B ELF: total `7.56 ms`, `modules.elf` `6.93 ms`; both scans used a rule with no module reference. See `evaluateConditions()` in [`interceptScanner.mjs`](../../src/interceptScanner.mjs). | Track module usage during compilation and parse PE/ELF only when at least one rule needs it, or make module access lazy. This is the largest fixed cost for binary files. |
-| **High** | Every custom module is initialized on every scan, even if unused | CPU / memory | A custom module with a 10 ms `initialize()` but no rule reference made a scan take `12.9 ms`, with `11.17 ms` attributed to that module. See the custom-module loop in [`evaluateConditions`](../../src/interceptScanner.mjs). | Reuse the `usedModules` analysis already present for filter rules, or collect used module roots for normal rules at compile time, and initialize only those modules. |
+| **Done** | PE and ELF were auto-parsed even when no rule referenced `pe` or `elf` | CPU | Before: 1 KB PE total `7.25 ms`, `modules.pe` `5.42 ms`; 512 B ELF total `7.56 ms`, `modules.elf` `6.93 ms` with no module reference. After: `1.21 ms` for the PE sample and `0.12 ms` for the ELF sample, with `modules.pe`/`modules.elf` both `0`. See [`evaluateConditions`](../../src/interceptScanner.mjs) and the compile-time `usedModules` collection in [`yaraRuleCompiler.mjs`](../../src/yaraRuleCompiler.mjs). | Implemented: only parse when a compiled rule references `pe`, `elf`, or `entrypoint`; the compiler expands `entrypoint` into both binary dependencies, so the scanner has no separate binary special case. |
+| **Done** | Every custom module was initialized on every scan, even if unused | CPU / memory | Before: a module with a 10 ms `initialize()` but no rule reference made a scan take `12.9 ms` (`11.17 ms` in that module). After: `0.16 ms`, with the unused module not loaded or initialized. See the custom-module loop in [`evaluateConditions`](../../src/interceptScanner.mjs). | Implemented: normal rules collect `usedModules` at compile time; only referenced custom modules are loaded and initialized. |
 | **High** | Hex strings build a full hex copy of the buffer | CPU / memory | 1 / 4 / 16 MB hex scans: total `91.6 / 426.6 / 1601.3 ms`; `buildMatches` was `86.9 / 414.9 / 1558.0 ms` (~95–97%). Transient `heapTotal` grew by ~46 / 61 / 61 MB. See the hex matcher in [`yaraStringMatch.mjs`](../../src/yaraStringMatch.mjs). | Replace `Array.from(data).map(toHex).join("")` with a direct/chunked byte-to-hex builder. This removes the boxed byte array and N short strings, reducing both CPU and GC churn. |
 | **Medium** | AC transitions use per-node `Map` lookups | CPU | 800 strings / 1 MB random buffer: total `7.26 ms`; `acSearch` `4.07 ms` (~56%), plus `buildAutomaton` `1.33 ms` on the first scan. See [`ahocorasickEngine.mjs`](../../src/ahocorasickEngine.mjs). | Consider a flat typed-array transition table instead of `Map` per node; benchmark against the current implementation before changing. |
 | **Medium** | Regex scans retain full decoded UTF-16 text in a global `WeakMap` | Memory | `~1.88×` the buffer live after GC for a full-buffer regex scan; see §2. See [`decodedBuffers`](../../src/yaraStringMatch.mjs). | Decide between retaining the cache for repeated scans and clearing/bounding it per scan. A non-ASCII match can also build an O(N) `byteOf` index. |
@@ -405,7 +409,7 @@ dropped from `11.9 ms` to `1.8 ms`, and condition parsing dropped from `7.2 ms` 
 
 ### Priority recommendation
 
-Condition AST caching is implemented. If binary-heavy workloads matter, avoid eager PE/ELF
-parsing and unused custom-module initialization next. Hex conversion remains the largest
-single-scan CPU/GC cost for hex rules, while the regex decoded-text cache is primarily a memory
-trade-off.
+Condition AST caching, used-module tracking, and lazy PE/ELF/custom-module initialization are
+implemented. Hex conversion remains the largest single-scan CPU/GC cost for hex rules, while the
+regex decoded-text cache is primarily a memory trade-off. AC transition flattening is the next
+CPU candidate.
