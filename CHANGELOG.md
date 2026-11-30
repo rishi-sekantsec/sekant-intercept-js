@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased
+## v1.1.0
+
+- Added support for overlapping `scan()` calls on a single `InterceptScanner`, with isolated
+  per-scan filter diagnostics/caches and configuration/module snapshots
+- Rule changes during an in-flight scan now throw the exported `ScanInProgressError`
+  (`compile()`, `addRules()`, `clearRules()`, and `clear()`)
+- Bounded Aho-Corasick candidate generation at `maxMatches × 5` per string and capped returned
+  matches/offsets at `maxMatches`, preventing unbounded memory and OOMs on repetitive inputs;
+  literal text matches now honor `maxMatches`
+- Cached parsed rule condition ASTs and made PE/ELF parsing and custom-module initialization
+  lazy based on the modules referenced by compiled rules, reducing repeated scan CPU
+
+## v1.0.4
 
 - Added support for the `nocase` modifier on regular expressions (`/foo/ nocase`), which YARA
   accepts as an alias for the `i` flag
