@@ -374,3 +374,34 @@ The 10× estimate is superseded. The realistic statement is:
 > Per-scan live memory is dominated by the caller buffer for ordinary literal scans, by retained
 > decoded text for regex scans, and by AC candidate/match accumulation for repetitive inputs. The
 > latter is now bounded by `maxMatches × 5` candidates and `maxMatches` output matches per string.
+
+---
+
+## 8. Additional performance hotspots (diagnostics only)
+
+No core scanner path performs disk or network I/O; callers supply buffers and the scanner works
+in memory. Custom modules can add I/O, but that is outside the scanner’s control. The remaining
+observed hotspots are CPU and memory costs.
+
+Measurements below are indicative (Node 26/macOS, timing instrumentation enabled) and are intended
+to prioritize follow-up work, not as hard gates.
+
+| Priority | Hotspot | Type | Evidence | Suggested follow-up |
+|---|---|---|---|---|
+| **High** | Rule condition AST is parsed per rule on every scan | CPU | 500 simple rules, 64 KB buffer: total `10.19 ms`; `evaluateConditions` `8.09 ms`; `conditionParsing` `6.16 ms` (~60%). See [`evaluateRuleCondition`](../../src/interceptScanner.mjs) and [`parseConditionToAST`](../../src/yaraConditionParser.mjs). | Cache the parsed AST on the compiled rule (compile time or first scan). The AST depends on the rule’s string keys, not on scan data. This also lets `compiledRegexCache` survive across scans. |
+| **High** | PE and ELF are auto-parsed even when no rule references `pe` or `elf` | CPU | 1 KB PE: total `7.25 ms`, `modules.pe` `5.42 ms`. 512 B ELF: total `7.56 ms`, `modules.elf` `6.93 ms`; both scans used a rule with no module reference. See `evaluateConditions()` in [`interceptScanner.mjs`](../../src/interceptScanner.mjs). | Track module usage during compilation and parse PE/ELF only when at least one rule needs it, or make module access lazy. This is the largest fixed cost for binary files. |
+| **High** | Every custom module is initialized on every scan, even if unused | CPU / memory | A custom module with a 10 ms `initialize()` but no rule reference made a scan take `12.9 ms`, with `11.17 ms` attributed to that module. See the custom-module loop in [`evaluateConditions`](../../src/interceptScanner.mjs). | Reuse the `usedModules` analysis already present for filter rules, or collect used module roots for normal rules at compile time, and initialize only those modules. |
+| **High** | Hex strings build a full hex copy of the buffer | CPU / memory | 1 / 4 / 16 MB hex scans: total `91.6 / 426.6 / 1601.3 ms`; `buildMatches` was `86.9 / 414.9 / 1558.0 ms` (~95–97%). Transient `heapTotal` grew by ~46 / 61 / 61 MB. See the hex matcher in [`yaraStringMatch.mjs`](../../src/yaraStringMatch.mjs). | Replace `Array.from(data).map(toHex).join("")` with a direct/chunked byte-to-hex builder. This removes the boxed byte array and N short strings, reducing both CPU and GC churn. |
+| **Medium** | AC transitions use per-node `Map` lookups | CPU | 800 strings / 1 MB random buffer: total `7.26 ms`; `acSearch` `4.07 ms` (~56%), plus `buildAutomaton` `1.33 ms` on the first scan. See [`ahocorasickEngine.mjs`](../../src/ahocorasickEngine.mjs). | Consider a flat typed-array transition table instead of `Map` per node; benchmark against the current implementation before changing. |
+| **Medium** | Regex scans retain full decoded UTF-16 text in a global `WeakMap` | Memory | `~1.88×` the buffer live after GC for a full-buffer regex scan; see §2. See [`decodedBuffers`](../../src/yaraStringMatch.mjs). | Decide between retaining the cache for repeated scans and clearing/bounding it per scan. A non-ASCII match can also build an O(N) `byteOf` index. |
+| **Medium** | Module data is deeply cloned into every scan result | CPU / memory | `evaluateConditions()` copies non-function module properties and recursively removes `raw_data`/`data` via `removeKeyDeep()` for every scan. See [`interceptScanner.mjs`](../../src/interceptScanner.mjs). | Avoid cloning module objects unless the caller requests module output, or copy only the small requested fields. |
+| **Medium** | Compile-time atom expansion | CPU / memory | `generateCaseVariants()` can create up to `2^atomLength` nocase variants; XOR ranges can create one atom per key (for example `xor(0-255)`); `buildFailures()` concatenates failure outputs. See [`ahocorasickEngine.mjs`](../../src/ahocorasickEngine.mjs). | Add compile-time caps or diagnostics for large XOR ranges/nocase variant counts, and measure atom count and compile time for the production rule set. |
+| **Low** | AC scan continues after all strings reach the candidate cap | CPU | Repetitive inputs still traverse the full buffer; the 5× cap bounds candidates but does not stop the scan. | Track how many AC-backed strings have reached the cap and exit early when all are exhausted. Strings with no candidates prevent early exit, so this is an optimization, not a guarantee. |
+| **Low** | Filter path hashes and byte-compares every candidate buffer | CPU | `hashBytes()` plus a full byte comparison is performed on each filter-cache hit; candidate counts are now bounded by `maxMatches × 5`. See [`interceptScanner.mjs`](../../src/interceptScanner.mjs). | Keep unless profiling shows filter-heavy scans are hot; consider stronger keys or bounded per-scan caches. |
+
+### Priority recommendation
+
+If only one CPU change is made next, cache rule condition ASTs. If binary-heavy workloads matter,
+avoid eager PE/ELF parsing and unused custom-module initialization next. Hex conversion remains the
+largest single-scan CPU/GC cost for hex rules, while the regex decoded-text cache is primarily a
+memory trade-off.
