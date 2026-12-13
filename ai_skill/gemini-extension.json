@@ -1,0 +1,5 @@
+{
+  "name": "sekant-intercept-rules",
+  "version": "1.0.0",
+  "description": "Generate and review Sekant Intercept YARA rules by Sekant Security for upload, download, clipboard and generic content scans."
+}

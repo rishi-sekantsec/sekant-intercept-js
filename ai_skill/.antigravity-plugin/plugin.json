@@ -1,0 +1,26 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "sekant-intercept-rules",
+  "displayName": "Sekant Intercept Rules",
+  "version": "1.0.0",
+  "description": "Generate and review Sekant Intercept YARA rules for upload, download, clipboard and generic content scans in the browser extension.",
+  "homepage": "https://sekantsecurity.com",
+  "license": "Apache-2.0",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Write an upload policy rule that blocks AI sites",
+    "Write a download rule that blocks executables from unfamiliar sites",
+    "Write a clipboard rule that blocks pasted private keys"
+  ],
+  "author": {
+    "name": "Sekant Security",
+    "url": "https://sekantsecurity.com"
+  },
+  "keywords": [
+    "yara",
+    "sekant",
+    "intercept",
+    "dlp",
+    "detection"
+  ]
+}
