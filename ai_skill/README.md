@@ -34,10 +34,14 @@ Replace `your-org/sekant-intercept-rules` with the repository that holds the mar
 ## Package layout
 
 ```
-plugin.json                                         OpenAI portable manifest
 downloads/sekant-intercept-rules-skill.zip          Skill folder for the ChatGPT and Gemini web uploads
 sekant-intercept-rules/                             The skill and its references
 assets/                                             Plugin logo and icon
+plugin.json                                         OpenAI portable manifest
+.claude-plugin/plugin.json                          Claude plugin manifest
+.claude-plugin/marketplace.json                     Self-hosted Claude marketplace
+.antigravity-plugin/plugin.json                     Antigravity plugin manifest
+gemini-extension.json                               Legacy Gemini CLI extension manifest
 ```
 
 ## License
