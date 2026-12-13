@@ -1,8 +1,12 @@
 # Sekant Intercept Rules
 
-A portable agent skill that writes YARA rules for the Sekant Intercept engine inside the Sekant browser extension. It covers upload policy, download, clipboard and generic content scans. The skill encodes the Intercept module surface, upload file selectors, the meta contract, the tag vocabulary and the engine limits, so the rules it returns load without silent failures.
+A portable agent skill that authors rules for the Intercept.js engine embedded in Sekant Web Security (Browser Extension). 
 
-The reader is a customer admin who does not know YARA. Every answer is one fenced `yara` block, with `block`, `warn` or `report` remediation and a user-facing message.
+Intercept.js rule structure is based on YARA; most YARA rules will work as-is. Intercept.js has expanded capabilities to enable context-aware detection rules & to cover Data Loss Prevention use-cases. 
+
+The skill includes context of the customs modules and extended capabilities, to enable high fidelity rule generation in seconds with your favorite AI (ChatGPT, Claude, Gemini).
+
+The user is not expected to know YARA. Every answer is one fenced `yara` block, with `block`, `warn` or `report` remediation and a user-facing message.
 
 Built by [Sekant Security](https://sekantsecurity.com).
 
