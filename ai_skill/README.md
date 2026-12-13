@@ -15,12 +15,6 @@ Built by [Sekant Security](https://sekantsecurity.com).
 | Clipboard | The clipboard bytes, page context and `sekant.clipboard` |
 | Generic content scan | Whatever buffer the host supplies |
 
-## What it does not do
-
-- No Sigma, Suricata, Snort, KQL or other rule languages.
-- No backend, API, UI or deployment discussion.
-- No invented modules, helpers, meta keys or category tags.
-
 ## Install
 
 - **Claude**: install from the Claude directory once listed, or add this repository as a marketplace and install `sekant-intercept-rules`.
@@ -40,22 +34,10 @@ Replace `your-org/sekant-intercept-rules` with the repository that holds the mar
 ## Package layout
 
 ```
-plugin.json                            OpenAI portable manifest
-.claude-plugin/plugin.json             Claude plugin manifest
-.claude-plugin/marketplace.json        Self-hosted Claude marketplace
-.antigravity-plugin/plugin.json        Antigravity plugin manifest
-gemini-extension.json                  Legacy Gemini CLI extension manifest
-downloads/sekant-intercept-rules-skill.zip  Skill folder for the ChatGPT and Gemini web uploads
-skills/sekant-intercept-rules/         The skill and its references
-assets/                                Plugin logo and icon
-```
-
-## Validation
-
-The bundle passes `claude plugin validate`, `agy plugin validate`, `gemini extensions validate` and the OpenAI Agent Plugins schema. Run every check with one command:
-
-```powershell
-.\scripts\validate-all.ps1
+plugin.json                                         OpenAI portable manifest
+downloads/sekant-intercept-rules-skill.zip          Skill folder for the ChatGPT and Gemini web uploads
+sekant-intercept-rules/                             The skill and its references
+assets/                                             Plugin logo and icon
 ```
 
 ## License
