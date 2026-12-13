@@ -1,0 +1,38 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "sekant-intercept-rules",
+  "version": "1.0.0",
+  "description": "Generate and review Sekant Intercept YARA rules for upload, download, clipboard and generic content scans.",
+  "author": {
+    "name": "Sekant Security",
+    "url": "https://sekantsecurity.com"
+  },
+  "license": "Apache-2.0",
+  "homepage": "https://sekantsecurity.com",
+  "keywords": [
+    "yara",
+    "sekant",
+    "intercept",
+    "dlp",
+    "detection-rules"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Sekant Intercept Rules",
+        "shortDescription": "Write Sekant Intercept YARA rules",
+        "longDescription": "Generate compilable YARA rules for the Sekant Intercept engine across upload policy, download, clipboard and generic content scans. The skill encodes the Intercept module surface, the upload file selectors, the meta contract, the tag vocabulary and the engine limits, so the output loads without silent failures. It returns a single YARA block with block, warn or report remediation.",
+        "developerName": "Sekant Security",
+        "websiteURL": "https://sekantsecurity.com",
+        "defaultPrompt": [
+          "Write an upload policy rule that blocks uploads to AI sites, with allowlisted sites silent.",
+          "Write a download rule that blocks executables from unfamiliar sites.",
+          "Write a clipboard rule that blocks pasted private keys."
+        ],
+        "brandColor": "#22D3EE",
+        "composerIcon": "./assets/icon.png",
+        "logo": "./assets/logo.png"
+      }
+    }
+  }
+}
