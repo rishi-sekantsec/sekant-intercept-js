@@ -10,6 +10,10 @@
       "name": "sekant-intercept-rules",
       "source": "./",
       "description": "Generate and review Sekant Intercept YARA rules for upload, download, clipboard and generic content scans.",
+      "author": {
+        "name": "Sekant Security",
+        "url": "https://sekantsecurity.com"
+      },
       "category": "Security",
       "tags": [
         "yara",
